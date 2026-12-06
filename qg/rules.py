@@ -24,9 +24,10 @@ from typing import Any
 
 import yaml
 
-from qg import git, jscomments, paths, peaks, proc
+from qg import git, jscomments, langcomments, languages, paths, peaks, proc
 from qg.audit import RULE
-from qg.config import DEFAULT_LANE_LIMITS, Reader, Rules, load_yaml
+from qg.config import DEFAULT_LANE_LIMITS, Reader, Rules
+from qg.configfile import PROFILE_SUFFIX, decode
 from qg.queue import CommandRun
 from qg.sandbox import Sandbox, base_env
 from qg.stages import MAX_FAILURES, StageResult
@@ -34,7 +35,7 @@ from qg.util import atomic_write, die, human, now_iso
 
 PROFILES = Path(__file__).parent / "profiles"
 SOURCE_SUFFIX = ".py"
-COMMENTED_SUFFIXES = (SOURCE_SUFFIX, *jscomments.SUFFIXES)
+COMMENTED_SUFFIXES = (SOURCE_SUFFIX, *jscomments.SUFFIXES, *languages.SUFFIXES)
 DOCUMENTED = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
 MARKDOWN_SUFFIX = ".md"
 TESTS = "tests"
@@ -77,6 +78,9 @@ class Profile:
     comments: Rule | None
     markdown: Rule | None
     detect: dict[str, tuple[str, ...]]
+    size: Rule | None = None
+    max_lines: int = 0
+    layers: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -112,10 +116,10 @@ def _matches(path: str, globs: tuple[str, ...]) -> bool:
 
 
 def profile_text(name: str) -> str:
-    """Returns the YAML of bundled profile `name`; exits when there is none."""
-    path = PROFILES / f"{name}.yml"
+    """Returns the text of bundled profile `name`; exits when there is none."""
+    path = PROFILES / f"{name}{PROFILE_SUFFIX}"
     if not path.is_file():
-        known = ", ".join(sorted(p.stem for p in PROFILES.glob("*.yml")))
+        known = ", ".join(sorted(p.stem for p in PROFILES.glob(f"*{PROFILE_SUFFIX}")))
         die(f"rules.profile: no profile {name!r}; bundled: {known}")
     return path.read_text()
 
@@ -162,10 +166,10 @@ def _rule_id(reader: Reader, value: Any, where: str) -> str:
 
 def load_profile(rules: Rules) -> Profile:
     """Returns the profile of `rules` resolved against its layers; exits on any mistake."""
-    source = f"qg/profiles/{rules.profile}.yml"
+    source = f"qg/profiles/{rules.profile}{PROFILE_SUFFIX}"
     reader = Reader(source)
     raw = reader.mapping(
-        load_yaml(profile_text(rules.profile), source),
+        decode(profile_text(rules.profile), source),
         "<root>",
         required=("layers",),
         optional=("description", "detect", "forbidden_imports", "banned", "hygiene"),
@@ -226,8 +230,27 @@ def load_profile(rules: Rules) -> Profile:
                 {keys[0]: entry[keys[0]]},
             )
         )
-    hygiene = reader.mapping(raw.get("hygiene", {}), "hygiene", optional=("comments", "markdown"))
-    comments = markdown = None
+    hygiene = reader.mapping(
+        raw.get("hygiene", {}), "hygiene", optional=("comments", "markdown", "size")
+    )
+    comments = markdown = size = None
+    max_lines = 0
+    if "size" in hygiene:
+        entry = reader.mapping(
+            hygiene["size"],
+            "hygiene.size",
+            required=("id", "message", "max_lines"),
+            optional=("allow",),
+        )
+        max_lines = rules.max_file_lines or reader.integer(
+            entry["max_lines"], "hygiene.size.max_lines", 1
+        )
+        size = Rule(
+            _rule_id(reader, entry["id"], "hygiene.size.id"),
+            reader.text(entry["message"], "hygiene.size.message"),
+            None,
+            (*reader.texts(entry.get("allow", []), "hygiene.size.allow"), *rules.size_allow),
+        )
     if "comments" in hygiene:
         entry = reader.mapping(hygiene["comments"], "hygiene.comments", required=("id", "message"))
         comments = Rule(
@@ -246,7 +269,7 @@ def load_profile(rules: Rules) -> Profile:
             None,
             (*allowed, *rules.markdown_allow),
         )
-    ids = [rule.id for rule in (*found, comments, markdown) if rule is not None]
+    ids = [rule.id for rule in (*found, comments, markdown, size) if rule is not None]
     if len(set(ids)) != len(ids):
         reader.fail("<root>", "a rule id is used twice")
     stray = [name for name in rules.disable if name not in ids]
@@ -259,6 +282,9 @@ def load_profile(rules: Rules) -> Profile:
         None if comments is None or comments.id in off else comments,
         None if markdown is None or markdown.id in off else markdown,
         detect,
+        None if size is None or size.id in off else size,
+        max_lines,
+        names,
     )
 
 
@@ -349,6 +375,8 @@ def comment_lines(text: str, name: str) -> list[int]:
     """Returns the lines of `text` (path `name`) holding a comment or a docstring of 2+ lines."""
     if name.endswith(jscomments.SUFFIXES):
         return jscomments.comment_lines(text, name)
+    if name.endswith(languages.SUFFIXES):
+        return langcomments.comment_lines(text, name)
     try:
         tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
     except (tokenize.TokenError, SyntaxError) as exc:
@@ -390,6 +418,100 @@ def added_lines(repo: str, old: str, new: str, text: str) -> set[int]:
     if not old:
         return set(range(1, text.count("\n") + 2))
     return git.added_lines(git.out(repo, "diff", "-U0", old, new))
+
+
+def removed_comments(repo: str, base: str, head: str) -> Counter[str]:
+    """Returns the stripped text of each comment or docstring line `base..head` removes from a
+    commented file, deleted files and the old side of renames included, with its count."""
+    gone = [
+        (old_oid, "" if status == "D" else new_oid, old or path)
+        for status, old_mode, old_oid, _, new_oid, old, path in git.raw_changes(
+            repo, base, head, "DMR"
+        )
+        if old_mode in REGULAR and (old or path).endswith(COMMENTED_SUFFIXES)
+    ]
+    data = git.blobs(repo, sorted({old_oid for old_oid, _, _ in gone}))
+    found: Counter[str] = Counter()
+    for old_oid, new_oid, name in gone:
+        text = data[old_oid].decode(errors="replace")
+        rows = text.split("\n")
+        if new_oid:
+            removed = git.removed_lines(git.out(repo, "diff", "-U0", old_oid, new_oid))
+        else:
+            removed = set(range(1, len(rows) + 1))
+        found.update(rows[row - 1].strip() for row in comment_lines(text, name) if row in removed)
+    return found
+
+
+def line_total(data: bytes) -> int:
+    """Returns how many lines a file's bytes hold."""
+    if not data:
+        return 0
+    return data.count(b"\n") + (0 if data.endswith(b"\n") else 1)
+
+
+def size_hits(repo: str, profile: Profile, changed: list[tuple[str, ...]]) -> list[Hit]:
+    """Returns a hit for each changed source file longer than the profile's limit that the change
+    made longer (a new file counts from zero)."""
+    rule = profile.size
+    if rule is None:
+        return []
+    sized = [
+        (old_mode, old_oid, new_oid, new)
+        for _, old_mode, old_oid, new_mode, new_oid, _, new in changed
+        if new.endswith(COMMENTED_SUFFIXES) and new_mode in REGULAR and rule.applies(new)
+    ]
+    wanted = [new_oid for _, _, new_oid, _ in sized]
+    wanted += [old_oid for old_mode, old_oid, _, _ in sized if old_mode in REGULAR]
+    data = git.blobs(repo, sorted(set(wanted)))
+    found = []
+    for old_mode, old_oid, new_oid, new in sized:
+        after = line_total(data[new_oid])
+        before = line_total(data[old_oid]) if old_mode in REGULAR else 0
+        if after > profile.max_lines and after > before:
+            found.append(
+                Hit(
+                    rule.id,
+                    new,
+                    after,
+                    f"{rule.message} ({after} lines, limit {profile.max_lines})",
+                )
+            )
+    return found
+
+
+def oversized(
+    repo: str, profile: Profile, entries: list[tuple[str, str, str]]
+) -> list[tuple[str, int]]:
+    """Returns the source files of tree `entries` longer than the profile's limit with their
+    line counts, longest first."""
+    rule = profile.size
+    if rule is None:
+        return []
+    sized = {
+        name: oid
+        for mode, oid, name in entries
+        if name.endswith(COMMENTED_SUFFIXES) and mode in REGULAR and rule.applies(name)
+    }
+    data = git.blobs(repo, sorted(set(sized.values())))
+    found = [(name, line_total(data[oid])) for name, oid in sized.items()]
+    return sorted(
+        ((name, lines) for name, lines in found if lines > profile.max_lines),
+        key=lambda item: (-item[1], item[0]),
+    )
+
+
+def size_report(repo: str, rules: Rules, sha: str) -> str | None:
+    """Returns the nightly's line on the files over the limit at `sha`, None when none is."""
+    profile = load_profile(rules)
+    found = oversized(repo, profile, git.tree_entries(repo, sha))
+    if not found:
+        return None
+    top = ", ".join(f"{name} ({lines})" for name, lines in found[:TOP_FILES])
+    return (
+        f"{profile.size.id}: {len(found)} file(s) over {profile.max_lines} lines "
+        f"(advisory, to split); longest: {top}"
+    )
 
 
 def check(
@@ -445,14 +567,24 @@ def check(
                 if after[rule] > before[rule]:
                     regressions += [hit for hit in hits[f"head/{new}"] if hit.rule == rule]
         if profile.comments is not None:
-            for new, old in commented.items():
+            moved = removed_comments(repo, base, head)
+            for new, old in sorted(commented.items()):
                 text = (root / f"head/{new}").read_text(errors="replace")
+                rows = text.split("\n")
                 added = added_lines(repo, old, blob[new], text)
-                regressions += [
-                    Hit(profile.comments.id, new, line, profile.comments.message)
-                    for line in comment_lines(text, new)
-                    if line in added
-                ]
+                for line in comment_lines(text, new):
+                    if line not in added:
+                        continue
+                    said = rows[line - 1].strip()
+                    if not said:
+                        continue
+                    if moved[said] > 0:
+                        moved[said] -= 1
+                        continue
+                    regressions.append(
+                        Hit(profile.comments.id, new, line, profile.comments.message)
+                    )
+    regressions += size_hits(repo, profile, changed)
     if profile.markdown is not None:
         regressions += [
             Hit(profile.markdown.id, new, 1, profile.markdown.message)
@@ -497,6 +629,9 @@ def baseline(
             for name in regular:
                 text = (root / f"head/{name}").read_text(errors="replace")
                 counts[(profile.comments.id, name)] += len(comment_lines(text, name))
+    if profile.size is not None:
+        for name, lines in oversized(repo, profile, entries):
+            counts[(profile.size.id, name)] += lines - profile.max_lines
     if profile.markdown is not None:
         for name in tracked:
             if name.endswith(MARKDOWN_SUFFIX) and profile.markdown.applies(name):

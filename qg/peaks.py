@@ -133,16 +133,19 @@ def history(repo: str, lane: str) -> list[int]:
 
 
 @contextmanager
-def measured(run_id: str) -> Iterator[list[int]]:
-    """Samples the biggest live lane scope of `run_id` every SAMPLE_SECONDS while the block runs;
-    yields a one-item list holding it, final once the block ends."""
+def measured(run_id: str, lane: str | None = None) -> Iterator[list[int]]:
+    """Samples the biggest live lane scope of `run_id`, or only those of `lane`, every
+    SAMPLE_SECONDS while the block runs; yields a one-item list holding it, final once the block
+    ends."""
     stop = threading.Event()
     seen = [0]
 
     def loop() -> None:
         """Samples the live scopes every SAMPLE_SECONDS until `stop`."""
         while not stop.wait(SAMPLE_SECONDS):
-            seen[0] = max(seen[0], *sample(run_id).values(), 0)
+            found = sample(run_id)
+            sizes = found.values() if lane is None else [found.get(lane, 0)]
+            seen[0] = max(seen[0], *sizes, 0)
 
     thread = threading.Thread(target=loop, name="peaks-measured", daemon=True)
     thread.start()

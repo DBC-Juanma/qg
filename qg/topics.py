@@ -45,6 +45,7 @@ STOP_REASON = {
     "backend": "the backend suite did not pass",
     "frontend": "the frontend suite did not pass",
     "playwright": "an automated browser test did not pass",
+    "battery": "a scenario of the agent battery always failed",
     "qa": "the manual pass could not complete",
 }
 TOPIC_CSS = """

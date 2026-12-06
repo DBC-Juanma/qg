@@ -54,9 +54,8 @@ def parse_env(text: str) -> dict[str, str]:
     return found
 
 
-def run_secrets(cfg: Config) -> tuple[str, ...]:
-    """Returns the secret values of a run: the QA env-file keys and every account password."""
-    qa = cfg.qa
+def qa_secrets(qa: config.Qa | None) -> tuple[str, ...]:
+    """Returns the secret values of a QA section: its env-file keys and every account password."""
     if qa is None:
         return ()
     values = [account.password for account in qa.accounts]
@@ -68,11 +67,16 @@ def run_secrets(cfg: Config) -> tuple[str, ...]:
     return tuple(values)
 
 
+def run_secrets(cfg: Config) -> tuple[str, ...]:
+    """Returns the secret values of a run: the QA env-file keys and every account password."""
+    return qa_secrets(cfg.qa)
+
+
 def secrets_of(request_configs: list[dict]) -> tuple[str, ...]:
-    """Returns the secret values of every stored request configuration, parsed strictly."""
+    """Returns the secret values of every stored request, read from its QA section alone."""
     found: list[str] = []
     for raw in request_configs:
-        found += run_secrets(config.parse(raw, "a stored request"))
+        found += qa_secrets(config.stored_qa(raw, "a stored request"))
     return tuple(found)
 
 

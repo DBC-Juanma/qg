@@ -1,21 +1,32 @@
-"""verify.yml: the closed schema, its validation and the resolved configuration of a run."""
+"""verify.json: the closed schema, its validation and the resolved configuration of a run."""
 
+import json
 import math
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any, NoReturn
 
-import yaml
-
 from qg import git
+from qg.configfile import PROFILE_SUFFIX, VERIFY_PATH, decode
 from qg.util import die
 
-VERIFY_PATH = ".claude/verify.yml"
-PROTECTED_REFS = ("refs/heads/master", "refs/remotes/origin/master")
-STAGES = ("simplify", "static", "backend", "frontend", "playwright", "qa")
+PROTECTED_REFS = (
+    "refs/heads/master",
+    "refs/remotes/origin/master",
+    "refs/heads/main",
+    "refs/remotes/origin/main",
+)
+DB_PLACEHOLDER = re.compile(r"(?<!\$)\{(db|pg_port|pg_url_async|pg_url_sync)\}")
+STAGES = ("simplify", "static", "backend", "frontend", "playwright", "battery", "qa")
 ENVS = ("prod", "staging")
 COMMAND_STAGES = ("static", "backend", "frontend")
-LANES = {"static": ("static",), "tests": ("backend", "frontend", "playwright"), "qa": ("qa",)}
+LANES = {
+    "static": ("static",),
+    "tests": ("backend", "frontend", "playwright", "battery"),
+    "qa": ("qa",),
+}
 DEFAULT_STAGES = tuple(name for name in STAGES if name != "simplify")
 DEFAULT_LANE_LIMITS = {
     "setup": ("1600%", "8G"),
@@ -30,11 +41,13 @@ DEFAULT_TYPICAL_MINUTES = {
     "backend": 6,
     "frontend": 3,
     "playwright": 6,
+    "battery": 10,
     "qa": 12,
 }
 QA_BOOT_MINUTES = 3
 HUNT_RERUNS = 3
 HUNT_RERUN_MINUTES = 10
+DEFAULT_BATTERY_RERUNS = 3
 QA_BOOT_MINUTES_CAP = 13
 TIMEOUT_KEYS = (*STAGES, "setup", "teardown")
 SERVICE_UNIT = re.compile(r"[A-Za-z0-9:_.@-]+\.service")
@@ -44,6 +57,7 @@ DEFAULT_TIMEOUTS = {
     "backend": 15,
     "frontend": 8,
     "playwright": 15,
+    "battery": 20,
     "qa": 30,
     "setup": 30,
     "teardown": 5,
@@ -60,12 +74,14 @@ DEFAULT_SIMPLIFY_PATHS = (
 )
 DEADLINE_MARGIN_MINUTES = 10
 VERIFY_MINUTES = 15
+SPEC_MINUTES = 20
 DEFAULT_PROBE_MAX_P0 = 5
 DEFAULT_PROBE_COST_USD = 3
 DEFAULT_PROBE_MINUTES = 40
 DEFAULT_MUTANTS = 12
 DEFAULT_MUTANTS_MINUTES = 20
-AUDIT_LENSES = ("security",)
+AUDIT_LENSES = ("security", "architecture", "api", "concurrency", "performance", "practices")
+DEFAULT_AUDIT_LENSES = ("security",)
 DEFAULT_AUDIT_MINUTES = 240
 DEFAULT_CPU_QUOTA = "100%"
 DEFAULT_MEMORY_MAX = "1G"
@@ -73,47 +89,13 @@ CPU_QUOTA = re.compile(r"^\d+%$")
 MEMORY_MAX = re.compile(r"^(\d+[KMGT]?|infinity)$")
 SIZE_UNITS = {"": 1, "K": 2**10, "M": 2**20, "G": 2**30, "T": 2**40}
 PROFILE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
-
-
-class StrictLoader(yaml.SafeLoader):
-    """SafeLoader that refuses duplicate keys, merge keys, aliases, anchors and explicit tags."""
-
-    def compose_node(self, parent: Any, index: Any) -> Any:
-        """Rejects aliases, anchors and explicit tags before the node is composed."""
-        event = self.peek_event()
-        if isinstance(event, yaml.AliasEvent):
-            raise yaml.YAMLError(f"YAML aliases are not allowed (line {event.start_mark.line + 1})")
-        if getattr(event, "anchor", None) is not None:
-            raise yaml.YAMLError(f"YAML anchors are not allowed (line {event.start_mark.line + 1})")
-        if getattr(event, "tag", None) is not None:
-            raise yaml.YAMLError(
-                f"explicit YAML tags are not allowed (line {event.start_mark.line + 1})"
-            )
-        return super().compose_node(parent, index)
-
-    def construct_mapping(self, node: Any, deep: bool = False) -> dict[Any, Any]:
-        """Builds a mapping, refusing a repeated key and the `<<` merge key."""
-        if not isinstance(node, yaml.MappingNode):
-            raise yaml.YAMLError("expected a mapping")
-        found: dict[Any, Any] = {}
-        for key_node, value_node in node.value:
-            key = self.construct_object(key_node, deep=True)
-            if key == "<<":
-                raise yaml.YAMLError(
-                    f"merge key '<<' is not allowed (line {key_node.start_mark.line + 1})"
-                )
-            if key in found:
-                raise yaml.YAMLError(f"duplicate key {key!r} (line {key_node.start_mark.line + 1})")
-            found[key] = self.construct_object(value_node, deep=deep)
-        return found
-
-
-def load_yaml(text: str, source: str) -> Any:
-    """Parses `text` strictly (see StrictLoader); exits naming `source` on any error."""
-    try:
-        return yaml.load(text, Loader=StrictLoader)
-    except yaml.YAMLError as exc:
-        die(f"{source}: {exc}")
+CONTAINER_NAME = re.compile(r"^[a-z][a-z0-9_]*$")
+PROBE_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
+RESERVED_CONTAINER_NAME = re.compile(r"^(backend|frontend|pg|qapg|pg\d+)$")
+ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+DOCKER_MEMORY = re.compile(r"^\d+[bkmg]?$")
+DEFAULT_CONTAINER_MEMORY = "1g"
+DEFAULT_CONTAINER_CPUS = 2
 
 
 def memory_bytes(size: str) -> int | None:
@@ -135,9 +117,10 @@ def split_limit(limit: tuple[str, str], parts: int) -> tuple[str, str]:
 class Deps:
     """How the sandbox installs dependencies."""
 
-    python_sync: str
+    python_sync: str | None
     node_packages: tuple[str, ...]
     node_install: str
+    setup: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -146,6 +129,39 @@ class Postgres:
 
     image: str
     db: str
+
+
+@dataclass(frozen=True)
+class ProbeStep:
+    """One real operation against a container: an HTTP request on its port (`method`, `path`,
+    JSON `body`, expected `status`) or, with `command`, a command run with `docker exec`."""
+
+    path: str = ""
+    method: str = "GET"
+    body: str | None = None
+    status: int = 200
+    command: str | None = None
+
+
+@dataclass(frozen=True)
+class Container:
+    """A throwaway per-lane container of a run, such as a vector store, started empty."""
+
+    name: str
+    image: str
+    port_env: tuple[str, ...]
+    extra_ports: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    env: tuple[tuple[str, str], ...] = ()
+    data: str | None = None
+    ready: str | None = None
+    memory: str = DEFAULT_CONTAINER_MEMORY
+    cpus: float = DEFAULT_CONTAINER_CPUS
+    probe: tuple[ProbeStep, ...] = ()
+
+    @property
+    def port_keys(self) -> tuple[str, ...]:
+        """Returns the names of the host ports a lane allocates for it: its own, then each extra."""
+        return (self.name, *(f"{self.name}_{extra}" for extra, _ in self.extra_ports))
 
 
 @dataclass(frozen=True)
@@ -169,6 +185,21 @@ class Playwright:
     surface_map: str | None
     run: str
     shards: int = 1
+
+
+@dataclass(frozen=True)
+class Battery:
+    """The LLM battery stage: the agent's path globs that make it run, the command of the whole
+    battery, the command that reruns the scenarios `{scenarios}` names, the result file the
+    commands write (relative to the checkout), how many times a scenario that did not pass is
+    rerun and the optional gate command that judges the labels file `{labels}` in their place."""
+
+    paths: tuple[str, ...]
+    run: str
+    rerun: str
+    result: str
+    reruns: int = DEFAULT_BATTERY_RERUNS
+    gate: str = ""
 
 
 @dataclass(frozen=True)
@@ -283,19 +314,26 @@ class Mutants:
 @dataclass(frozen=True)
 class Lite:
     """`qg lite`: the command that runs the affected tests needing no database, and the globs of
-    those tests (empty: every test `affected.backend` selects)."""
+    those tests (empty: every test `affected.backend` selects). A repository with no
+    `affected.backend` names in `test_files` the globs of its test files: lite then runs the ones
+    the commit changes, each given to the command as `each` (`{path}`, `{stem}`; empty: the
+    path)."""
 
     command: str
     tests: tuple[str, ...] = ()
+    test_files: tuple[str, ...] = ()
+    each: str = ""
 
 
 @dataclass(frozen=True)
 class Audit:
     """The nightly audit inside S0: the lenses it runs before the simplify agent, commit by commit
-    and uncapped, and the minutes after which a hung audit fails."""
+    and uncapped, the minutes after which a hung audit fails, and the repository's documents its
+    agents follow (paths or globs; None: the root CLAUDE.md alone)."""
 
-    lenses: tuple[str, ...] = AUDIT_LENSES
+    lenses: tuple[str, ...] = DEFAULT_AUDIT_LENSES
     time_limit_minutes: int = DEFAULT_AUDIT_MINUTES
+    docs: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -308,6 +346,8 @@ class Rules:
     markdown_allow: tuple[str, ...] = ()
     disable: tuple[str, ...] = ()
     enforce: bool = True
+    max_file_lines: int | None = None
+    size_allow: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -326,10 +366,10 @@ class Policy:
 
 @dataclass(frozen=True)
 class Config:
-    """A validated verify.yml."""
+    """A validated verify.json."""
 
     deps: Deps
-    postgres: Postgres
+    postgres: Postgres | None
     resources: Resources
     timeouts: dict[str, int]
     command_stages: dict[str, tuple[str, ...]]
@@ -338,6 +378,7 @@ class Config:
     deploy: dict[str, Policy]
     teardown: tuple[str, ...] = ()
     services: tuple[str, ...] = ()
+    containers: tuple[Container, ...] = ()
     simplify: Simplify = Simplify()
     affected: Affected = Affected()
     typical_minutes: dict[str, int] = field(default_factory=lambda: dict(DEFAULT_TYPICAL_MINUTES))
@@ -346,15 +387,19 @@ class Config:
     lite: Lite | None = None
     audit: Audit | None = None
     rules: Rules | None = None
+    batch_only: bool = False
+    battery: Battery | None = None
 
     def configured(self, stage: str) -> bool:
-        """Tells whether verify.yml configures `stage`; simplify needs no configuration."""
+        """Tells whether verify.json configures `stage`; simplify needs no configuration."""
         if stage == "simplify":
             return True
         if stage in COMMAND_STAGES:
             return stage in self.command_stages
         if stage == "playwright":
             return self.playwright is not None
+        if stage == "battery":
+            return self.battery is not None
         return self.qa is not None
 
     def commands(self, stage: str) -> tuple[str, ...]:
@@ -362,7 +407,7 @@ class Config:
         return self.command_stages[stage]
 
     def policy(self, env: str) -> Policy:
-        """Returns the policy of `env`, exiting when verify.yml does not define it."""
+        """Returns the policy of `env`, exiting when verify.json does not define it."""
         if env not in self.deploy:
             die(f"{VERIFY_PATH}: deploy.{env} is not defined")
         return self.deploy[env]
@@ -375,6 +420,8 @@ class Config:
         if stage == "qa" and self.qa is not None:
             agent = math.ceil(round(self.qa.time_limit_minutes * qa_scale, 6))
             return max(self.timeouts["qa"], agent + QA_BOOT_MINUTES_CAP)
+        if stage == "battery" and self.battery is not None:
+            return self.timeouts[stage] * (1 + self.battery.reruns) + QA_BOOT_MINUTES_CAP
         return self.timeouts[stage]
 
     def qa_scaled(self, qa_scale: float) -> Qa:
@@ -400,9 +447,10 @@ class Config:
 
         The QA lane runs after the tests lane, so the two count as one. Simplify, when asked
         for, runs alone before the lanes. `extra` is what a release adds
-        (see `extra_minutes`); a run with QA adds the P0 verifier's VERIFY_MINUTES and, when
-        verify.yml configures `probe`, the probe pass's time limit; a run with the backend stage
-        adds the mutant hunt's time limit when verify.yml configures `mutants`.
+        (see `extra_minutes`); a run with QA adds the P0 verifier's VERIFY_MINUTES, the spec
+        review's SPEC_MINUTES and, when
+        verify.json configures `probe`, the probe pass's time limit; a run with the backend stage
+        adds the mutant hunt's time limit when verify.json configures `mutants`.
         """
         lanes = self.lane_stages([n for n in stage_set if n != "simplify"])
         chain = lanes.pop("tests", []) + lanes.pop("qa", [])
@@ -411,7 +459,7 @@ class Config:
         )
         alone = self.stage_minutes("simplify") if "simplify" in stage_set else 0
         minutes = alone + slowest + self.timeouts["setup"] + self.timeouts["teardown"]
-        verify = VERIFY_MINUTES if "qa" in stage_set else 0
+        verify = VERIFY_MINUTES + SPEC_MINUTES if "qa" in stage_set else 0
         if "qa" in stage_set and self.probe is not None:
             verify += self.probe.time_limit_minutes
         if "backend" in stage_set and self.mutants is not None:
@@ -622,6 +670,38 @@ def _playwright(reader: Reader, raw: Any) -> Playwright:
     )
 
 
+def _battery(reader: Reader, raw: Any, qa: Qa | None) -> Battery:
+    """Validates stages.battery; it boots the stack with stages.qa's boot, so it needs that."""
+    where = "stages.battery"
+    section = reader.mapping(
+        raw, where, required=("paths", "run", "rerun", "result"), optional=("reruns", "gate")
+    )
+    if qa is None:
+        reader.fail(where, "needs stages.qa: the battery runs on the stack its boot starts")
+    globs = reader.texts(section["paths"], f"{where}.paths")
+    if not globs:
+        reader.fail(f"{where}.paths", "expected at least one path glob of the agent")
+    rerun = reader.text(section["rerun"], f"{where}.rerun")
+    if "{scenarios}" not in rerun:
+        reader.fail(f"{where}.rerun", "must contain the {scenarios} placeholder")
+    result = reader.text(section["result"], f"{where}.result")
+    if result.startswith("/") or ".." in result.split("/"):
+        reader.fail(f"{where}.result", "expected a path inside the checkout")
+    gate = ""
+    if "gate" in section:
+        gate = reader.text(section["gate"], f"{where}.gate")
+        if "{labels}" not in gate:
+            reader.fail(f"{where}.gate", "must contain the {labels} placeholder")
+    return Battery(
+        paths=globs,
+        run=reader.text(section["run"], f"{where}.run"),
+        rerun=rerun,
+        result=result,
+        reruns=reader.integer(section.get("reruns", DEFAULT_BATTERY_RERUNS), f"{where}.reruns", 1),
+        gate=gate,
+    )
+
+
 def _affected(reader: Reader, raw: Any) -> Affected:
     """Validates the top-level `affected` section."""
     section = reader.mapping(raw, "affected", optional=("backend", "frontend"))
@@ -727,20 +807,43 @@ def _mutants(reader: Reader, raw: Any, affected: Affected) -> Mutants:
 
 
 def _lite(reader: Reader, raw: Any, affected: Affected) -> Lite:
-    """Validates the top-level `lite` section; it needs `affected.backend` to select the tests."""
-    section = reader.mapping(raw, "lite", required=("command",), optional=("tests",))
-    if affected.backend is None:
-        reader.fail("lite", "needs affected.backend: it selects the tests lite runs")
+    """Validates the top-level `lite` section: the tests it runs are selected by
+    `affected.backend`, or without it are the changed files that match `lite.test_files`."""
+    section = reader.mapping(
+        raw, "lite", required=("command",), optional=("tests", "test_files", "each")
+    )
+    test_files = reader.texts(section.get("test_files", []), "lite.test_files")
+    each = reader.text(section["each"], "lite.each") if "each" in section else ""
+    if affected.backend is None and not test_files:
+        reader.fail("lite", "needs affected.backend or lite.test_files: one selects its tests")
+    if affected.backend is not None and (test_files or each):
+        reader.fail("lite", "test_files and each are for a repository with no affected.backend")
+    if each and "{path}" not in each and "{stem}" not in each:
+        reader.fail("lite.each", "must contain {path} or {stem}")
     command = reader.text(section["command"], "lite.command")
     if "{tests}" not in command:
         reader.fail("lite.command", "must contain the {tests} placeholder")
-    return Lite(command=command, tests=reader.texts(section.get("tests", []), "lite.tests"))
+    return Lite(
+        command=command,
+        tests=reader.texts(section.get("tests", []), "lite.tests"),
+        test_files=test_files,
+        each=each,
+    )
+
+
+def _batch_only(reader: Reader, raw: Any) -> bool:
+    """Validates the top-level `verify` section: `batch_only` makes `qg verify` take only the
+    tip of the protected branch, one run at a time."""
+    section = reader.mapping(raw, "verify", optional=("batch_only",))
+    return reader.flag(section.get("batch_only", False), "verify.batch_only")
 
 
 def _audit(reader: Reader, raw: Any) -> Audit:
     """Validates the top-level `audit` section."""
-    section = reader.mapping(raw, "audit", required=(), optional=("lenses", "time_limit_minutes"))
-    lenses = reader.texts(section.get("lenses", list(AUDIT_LENSES)), "audit.lenses")
+    section = reader.mapping(
+        raw, "audit", required=(), optional=("lenses", "time_limit_minutes", "docs")
+    )
+    lenses = reader.texts(section.get("lenses", list(DEFAULT_AUDIT_LENSES)), "audit.lenses")
     unknown = [name for name in lenses if name not in AUDIT_LENSES]
     if not lenses or unknown:
         reader.fail("audit.lenses", f"expected some of {', '.join(AUDIT_LENSES)}")
@@ -749,7 +852,25 @@ def _audit(reader: Reader, raw: Any) -> Audit:
         time_limit_minutes=reader.integer(
             section.get("time_limit_minutes", DEFAULT_AUDIT_MINUTES), "audit.time_limit_minutes", 1
         ),
+        docs=_audit_docs(reader, section["docs"]) if "docs" in section else None,
     )
+
+
+def _audit_docs(reader: Reader, raw: Any) -> tuple[str, ...]:
+    """Validates `audit.docs`: paths or globs relative to the repository root, at least one."""
+    docs = reader.texts(raw, "audit.docs")
+    if not docs:
+        reader.fail("audit.docs", "expected at least one path or glob")
+    for index, doc in enumerate(docs):
+        if doc.startswith("/") or ".." in doc.split("/"):
+            reader.fail(f"audit.docs[{index}]", "expected a path inside the repository")
+    return docs
+
+
+def _layered(profile: str) -> bool:
+    """Tells whether bundled profile `profile` declares layers (true when there is no such file)."""
+    path = Path(__file__).parent / "profiles" / f"{profile}{PROFILE_SUFFIX}"
+    return not path.is_file() or bool(decode(path.read_text(), str(path))["layers"])
 
 
 def _rules(reader: Reader, raw: Any) -> Rules:
@@ -758,14 +879,23 @@ def _rules(reader: Reader, raw: Any) -> Rules:
         raw,
         "rules",
         required=("profile", "layers"),
-        optional=("tests", "markdown_allow", "disable", "enforce"),
+        optional=(
+            "tests",
+            "markdown_allow",
+            "disable",
+            "enforce",
+            "max_file_lines",
+            "size_allow",
+        ),
     )
     profile = reader.text(section["profile"], "rules.profile")
     if not PROFILE.match(profile):
         reader.fail("rules.profile", f"{profile!r} is not a profile name")
     layers = section["layers"]
-    if not isinstance(layers, dict) or not layers:
+    if not isinstance(layers, dict):
         reader.fail("rules.layers", "expected a mapping of layer names to lists of path globs")
+    if not layers and _layered(profile):
+        reader.fail("rules.layers", f"empty, but profile {profile!r} has layers to map")
     return Rules(
         profile=profile,
         layers={
@@ -776,6 +906,10 @@ def _rules(reader: Reader, raw: Any) -> Rules:
         markdown_allow=reader.texts(section.get("markdown_allow", []), "rules.markdown_allow"),
         disable=reader.texts(section.get("disable", []), "rules.disable"),
         enforce=reader.flag(section.get("enforce", True), "rules.enforce"),
+        max_file_lines=None
+        if "max_file_lines" not in section
+        else reader.integer(section["max_file_lines"], "rules.max_file_lines", 1),
+        size_allow=reader.texts(section.get("size_allow", []), "rules.size_allow"),
     )
 
 
@@ -820,6 +954,18 @@ def stored_policy(raw: Any, env: str, source: str) -> Policy:
     return _policy(reader, env, deploy[env])
 
 
+def stored_qa(raw: Any, source: str) -> Qa | None:
+    """Returns the QA section of a stored configuration, or None without one;
+    the rest of an old run's configuration is not checked against today's schema."""
+    reader = Reader(source)
+    if not isinstance(raw, dict):
+        reader.fail("<root>", "expected a mapping")
+    stages = raw.get("stages")
+    if not isinstance(stages, dict) or "qa" not in stages:
+        return None
+    return _qa(reader, stages["qa"])
+
+
 def _services(reader: Reader, raw: Any) -> tuple[str, ...]:
     """Returns the validated `services` unit names."""
     units = reader.texts(raw, "services")
@@ -829,18 +975,166 @@ def _services(reader: Reader, raw: Any) -> tuple[str, ...]:
     return units
 
 
+def _env_names(reader: Reader, raw: Any, path: str) -> tuple[str, ...]:
+    """Returns a non-empty list of environment variable names."""
+    names = reader.texts(raw, path)
+    if not names:
+        reader.fail(path, "expected at least one environment variable name")
+    for index, name in enumerate(names):
+        if not ENV_NAME.match(name):
+            reader.fail(f"{path}[{index}]", "expected an environment variable name")
+    return names
+
+
+def _container(reader: Reader, name: Any, body: Any) -> Container:
+    """Returns one validated container; it runs on the host network, so the image must be told
+    its host port through `port_env` (and `extra_ports`) and its bind address through `env`."""
+    path = f"containers.{name}"
+    if not isinstance(name, str) or not CONTAINER_NAME.match(name):
+        reader.fail(path, "expected lowercase letters, digits and _, starting with a letter")
+    if RESERVED_CONTAINER_NAME.match(name):
+        reader.fail(path, "the name is taken by the run's own ports, placeholders or Postgres")
+    if isinstance(body, dict) and "port" in body:
+        reader.fail(
+            f"{path}.port",
+            "containers run on the host network; name the env vars that take the lane's port "
+            "in port_env instead",
+        )
+    got = reader.mapping(
+        body,
+        path,
+        required=("image", "port_env"),
+        optional=("extra_ports", "env", "data", "ready", "memory", "cpus", "probe"),
+    )
+    port_env = _env_names(reader, got["port_env"], f"{path}.port_env")
+    raw_extra = got.get("extra_ports", {})
+    if not isinstance(raw_extra, dict):
+        reader.fail(f"{path}.extra_ports", "expected a mapping of port name to env var names")
+    extra_ports = []
+    for extra, names in raw_extra.items():
+        extra_path = f"{path}.extra_ports.{extra}"
+        if not isinstance(extra, str) or not CONTAINER_NAME.match(extra):
+            reader.fail(
+                extra_path, "expected lowercase letters, digits and _, starting with a letter"
+            )
+        extra_ports.append((extra, _env_names(reader, names, extra_path)))
+    raw_env = got.get("env", {})
+    if not isinstance(raw_env, dict):
+        reader.fail(f"{path}.env", "expected a mapping of env var name to value")
+    env = []
+    for key, value in raw_env.items():
+        if not isinstance(key, str) or not ENV_NAME.match(key):
+            reader.fail(f"{path}.env.{key}", "expected an environment variable name")
+        if not isinstance(value, str | int) or isinstance(value, bool):
+            reader.fail(f"{path}.env.{key}", "expected a string or an integer")
+        env.append((key, str(value)))
+    assigned = [*port_env, *(n for _, names in extra_ports for n in names), *(k for k, _ in env)]
+    twice = sorted({n for n in assigned if assigned.count(n) > 1})
+    if twice:
+        reader.fail(path, f"env var(s) {', '.join(twice)} set more than once")
+    data = reader.text(got["data"], f"{path}.data") if "data" in got else None
+    if data is not None and not data.startswith("/"):
+        reader.fail(f"{path}.data", "expected an absolute path inside the container")
+    ready = reader.text(got["ready"], f"{path}.ready") if "ready" in got else None
+    if ready is not None and not ready.startswith("/"):
+        reader.fail(f"{path}.ready", "expected an HTTP path starting with /")
+    memory = reader.text(got.get("memory", DEFAULT_CONTAINER_MEMORY), f"{path}.memory")
+    if not DOCKER_MEMORY.match(memory):
+        reader.fail(f"{path}.memory", "expected a docker size such as 512m or 1g")
+    cpus = got.get("cpus", DEFAULT_CONTAINER_CPUS)
+    if isinstance(cpus, bool) or not isinstance(cpus, int | float) or cpus <= 0:
+        reader.fail(f"{path}.cpus", "expected a number > 0")
+    return Container(
+        name=name,
+        image=reader.text(got["image"], f"{path}.image"),
+        port_env=port_env,
+        extra_ports=tuple(extra_ports),
+        env=tuple(env),
+        data=data,
+        ready=ready,
+        memory=memory,
+        cpus=cpus,
+        probe=_container_probe(reader, got.get("probe", []), f"{path}.probe"),
+    )
+
+
+def _container_probe(reader: Reader, raw: Any, path: str) -> tuple[ProbeStep, ...]:
+    """Returns the validated probe steps: one mapping or a list of them, each an HTTP request
+    (`path`, optional `method`, `body`, `status`) or a `command`."""
+    items = raw if isinstance(raw, list) else [raw]
+    steps = []
+    for index, item in enumerate(items):
+        at = f"{path}[{index}]" if isinstance(raw, list) else path
+        got = reader.mapping(item, at, optional=("command", "path", "method", "body", "status"))
+        if "command" in got:
+            if len(got) > 1:
+                reader.fail(at, "a command step takes no other key")
+            steps.append(ProbeStep(command=reader.text(got["command"], f"{at}.command")))
+            continue
+        if "path" not in got:
+            reader.fail(at, "expected `path` (an HTTP request) or `command`")
+        url_path = reader.text(got["path"], f"{at}.path")
+        if not url_path.startswith("/"):
+            reader.fail(f"{at}.path", "expected an HTTP path starting with /")
+        method = reader.text(got.get("method", "GET"), f"{at}.method")
+        if method not in PROBE_METHODS:
+            reader.fail(f"{at}.method", f"expected one of {', '.join(PROBE_METHODS)}")
+        status = got.get("status", 200)
+        if isinstance(status, bool) or not isinstance(status, int) or not 100 <= status <= 599:
+            reader.fail(f"{at}.status", "expected an HTTP status code")
+        body = got.get("body")
+        if body is not None and not isinstance(body, dict | list):
+            reader.fail(f"{at}.body", "expected a JSON object or list")
+        steps.append(
+            ProbeStep(
+                path=url_path,
+                method=method,
+                body=None if body is None else json.dumps(body),
+                status=status,
+            )
+        )
+    return tuple(steps)
+
+
+def _containers(reader: Reader, raw: Any) -> tuple[Container, ...]:
+    """Returns the validated `containers`, one per mapping key, no two sharing a port name."""
+    if not isinstance(raw, dict):
+        reader.fail("containers", "expected a mapping of name to container")
+    found = tuple(_container(reader, name, body) for name, body in raw.items())
+    keys = [key for container in found for key in container.port_keys]
+    clash = sorted({key for key in keys if keys.count(key) > 1})
+    if clash:
+        reader.fail("containers", f"port name(s) {', '.join(clash)} used twice")
+    return found
+
+
+def _texts(raw: Any) -> Iterator[str]:
+    """Yields every string value under the loaded value `raw`."""
+    if isinstance(raw, str):
+        yield raw
+    elif isinstance(raw, dict):
+        for value in raw.values():
+            yield from _texts(value)
+    elif isinstance(raw, list):
+        for value in raw:
+            yield from _texts(value)
+
+
 def parse(raw: Any, source: str) -> Config:
-    """Validates a loaded verify.yml and returns its Config; `source` names it in errors."""
+    """Validates a loaded verify.json and returns its Config; `source` names it in errors."""
     reader = Reader(source)
     top = reader.mapping(
         raw,
         "<root>",
-        required=("version", "deps", "postgres", "stages", "deploy"),
+        required=("version", "stages", "deploy"),
         optional=(
+            "deps",
+            "postgres",
             "resources",
             "timeouts_minutes",
             "teardown",
             "services",
+            "containers",
             "affected",
             "typical_minutes",
             "probe",
@@ -848,28 +1142,41 @@ def parse(raw: Any, source: str) -> Config:
             "lite",
             "audit",
             "rules",
+            "verify",
         ),
     )
     if top["version"] != 1:
         reader.fail("version", "must be 1")
 
     deps_raw = reader.mapping(
-        top["deps"], "deps", required=("python_sync",), optional=("node_packages", "node_install")
+        top.get("deps", {}),
+        "deps",
+        optional=("python_sync", "node_packages", "node_install", "setup"),
     )
     packages = reader.texts(deps_raw.get("node_packages", []), "deps.node_packages")
     if packages and "node_install" not in deps_raw:
         reader.fail("deps", "node_install is required when node_packages is not empty")
     deps = Deps(
-        python_sync=reader.text(deps_raw["python_sync"], "deps.python_sync"),
+        python_sync=reader.text(deps_raw["python_sync"], "deps.python_sync")
+        if "python_sync" in deps_raw
+        else None,
         node_packages=packages,
         node_install=reader.text(deps_raw["node_install"], "deps.node_install") if packages else "",
+        setup=reader.texts(deps_raw.get("setup", []), "deps.setup"),
     )
 
-    pg_raw = reader.mapping(top["postgres"], "postgres", required=("image", "db"))
-    postgres = Postgres(
-        image=reader.text(pg_raw["image"], "postgres.image"),
-        db=reader.text(pg_raw["db"], "postgres.db"),
-    )
+    postgres = None
+    if "postgres" in top:
+        pg_raw = reader.mapping(top["postgres"], "postgres", required=("image", "db"))
+        postgres = Postgres(
+            image=reader.text(pg_raw["image"], "postgres.image"),
+            db=reader.text(pg_raw["db"], "postgres.db"),
+        )
+    else:
+        used = sorted({name for text in _texts(top) for name in DB_PLACEHOLDER.findall(text)})
+        if used:
+            names = ", ".join(f"{{{name}}}" for name in used)
+            reader.fail("postgres", f"is not configured but a command uses {names}")
 
     res_raw = reader.mapping(
         top.get("resources", {}), "resources", optional=("cpu_quota", "memory_max", "lanes")
@@ -922,6 +1229,7 @@ def parse(raw: Any, source: str) -> Config:
         _playwright(reader, stages_raw["playwright"]) if "playwright" in stages_raw else None
     )
     qa = _qa(reader, stages_raw["qa"]) if "qa" in stages_raw else None
+    battery = _battery(reader, stages_raw["battery"], qa) if "battery" in stages_raw else None
     simplify = _simplify(reader, stages_raw["simplify"]) if "simplify" in stages_raw else Simplify()
 
     deploy_raw = reader.mapping(top["deploy"], "deploy", optional=ENVS)
@@ -941,6 +1249,7 @@ def parse(raw: Any, source: str) -> Config:
         deploy=deploy,
         teardown=reader.texts(top.get("teardown", []), "teardown"),
         services=_services(reader, top.get("services", [])),
+        containers=_containers(reader, top.get("containers", {})),
         simplify=simplify,
         affected=affected,
         typical_minutes=typical,
@@ -949,6 +1258,8 @@ def parse(raw: Any, source: str) -> Config:
         lite=_lite(reader, top["lite"], affected) if "lite" in top else None,
         audit=_audit(reader, top["audit"]) if "audit" in top else None,
         rules=_rules(reader, top["rules"]) if "rules" in top else None,
+        batch_only=_batch_only(reader, top.get("verify", {})),
+        battery=battery,
     )
     for env, policy in deploy.items():
         for stage in policy.stages:
@@ -962,7 +1273,7 @@ def parse(raw: Any, source: str) -> Config:
 
 @dataclass(frozen=True)
 class Loaded:
-    """The protected verify.yml of a repository: document, config and where it came from."""
+    """The protected verify.json of a repository: document, config and where it came from."""
 
     raw: dict[str, Any]
     config: Config
@@ -972,15 +1283,16 @@ class Loaded:
 
 
 def protected_ref(repo: str) -> str:
-    """Returns the local master when it exists, else origin/master; exits when neither exists."""
+    """Returns the first of master, origin/master, main and origin/main that exists; exits when
+    none does."""
     for candidate in PROTECTED_REFS:
         if git.ref_exists(repo, candidate):
             return candidate
-    die(f"{repo} has neither {' nor '.join(PROTECTED_REFS)}: no protected ref for verify.yml")
+    die(f"{repo} has none of {', '.join(PROTECTED_REFS)}: no protected ref for verify.json")
 
 
 def load(repo: str, sha: str) -> Loaded:
-    """Reads verify.yml from the protected ref, never from `sha`; notes when `sha` differs."""
+    """Reads verify.json from the protected ref, never from `sha`; notes when `sha` differs."""
     ref = protected_ref(repo)
     ref_sha = git.resolve_commit(repo, ref)
     text = git.show(repo, ref_sha, VERIFY_PATH)
@@ -990,6 +1302,16 @@ def load(repo: str, sha: str) -> Loaded:
             f"{ref} first; qg never reads it from the commit being verified"
         )
     source = f"{VERIFY_PATH}@{ref}:{ref_sha[:8]}"
-    raw = load_yaml(text, source)
+    raw = decode(text, source)
     config = parse(raw, source)
     return Loaded(raw, config, ref, ref_sha, git.show(repo, sha, VERIFY_PATH) != text)
+
+
+def read(text: str, source: str) -> Config:
+    """Returns the configuration the verify-file `text` holds; exits naming `source`."""
+    return parse(decode(text, source), source)
+
+
+def read_rules(text: str, source: str) -> Rules:
+    """Returns the rules the `text` of a bare rules mapping holds; exits naming `source`."""
+    return parse_rules(decode(text, source), source)

@@ -24,6 +24,7 @@ STAGE_LANES = {
     "backend": "tests",
     "frontend": "tests",
     "playwright": "tests",
+    "battery": "tests",
     "qa": "qa_stack",
 }
 STOP = threading.Event()
@@ -160,14 +161,17 @@ def oldest_running(run_id: str) -> bool:
 def wait_for_memory(run_id: str, stage: str, memory_max: str) -> None:
     """Blocks until the machine has the memory for `stage`; the oldest running run never waits.
 
+    The need is read again at every poll, so a run that ends meanwhile changes it.
+
     Raises Cancelled when the run is cancelled or the executor is stopping.
     """
     key = f"{stage} memory"
-    need = lane_need(queue.load(run_id).repo, STAGE_LANES[stage], memory_max)
+    repo = queue.load(run_id).repo
     while True:
         if STOP.is_set() or queue.load(run_id).cancel_requested:
             queue.set_waiting(run_id, key, None)
             raise proc.Cancelled
+        need = lane_need(repo, STAGE_LANES[stage], memory_max)
         available = available_memory()
         if oldest_running(run_id) or fits(available, need):
             queue.set_waiting(run_id, key, None)

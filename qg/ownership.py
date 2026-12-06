@@ -3,7 +3,7 @@
 import re
 from collections import Counter
 
-from qg import acs, git
+from qg import acs
 
 NO_OWNER = "unowned"
 
@@ -36,12 +36,8 @@ def owner_of(tags: tuple[str, ...], phases: list[tuple[str, str]]) -> str:
 
 
 def scenario_tags(repo: str, sha: str) -> list[tuple[str, tuple[str, ...]]]:
-    """Returns (scenario name, tags) of every feature file of the repo at `sha`."""
-    listed = git.out(repo, "ls-tree", "-r", "--name-only", sha, "--", acs.FEATURES_DIR)
-    scenarios: list[tuple[str, tuple[str, ...]]] = []
-    for file in (name for name in listed.splitlines() if name.endswith(".feature")):
-        scenarios += acs.walk(git.out(repo, "show", f"{sha}:{file}"))
-    return scenarios
+    """Returns (scenario name, tags) of every end-to-end scenario of the repo at `sha`."""
+    return [(name, tags) for _, name, tags in acs.scenarios(repo, sha)]
 
 
 def assign(
@@ -54,7 +50,10 @@ def assign(
     A failure line belongs to the scenario whose name, as a test-function slug, it holds; the
     longest such name wins so a short name never claims a longer one's failure.
     """
-    ordered = sorted(((acs.slug(name), tags) for name, tags in scenarios), key=lambda x: -len(x[0]))
+    ordered = sorted(
+        ((acs.slug(acs.fixed_part(name)), tags) for name, tags in scenarios),
+        key=lambda x: -len(x[0]),
+    )
     owners = []
     for line in failures:
         text = acs.slug(line)

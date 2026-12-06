@@ -10,12 +10,12 @@ import signal
 import subprocess
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, TextIO
+from typing import Any, TextIO
 from urllib.parse import urlsplit
 
 from qg import (
@@ -44,13 +44,16 @@ from qg.report import RUNNER_PREFIXES, SEVERITIES, Finding, load_findings, save_
 from qg.sandbox import Sandbox, base_env
 from qg.util import atomic_write, fill
 
-MCP_VERSION = "0.0.41"
+MCP_VERSION = "0.0.86"
 BOOT_SECONDS = 600
 GRACE_SECONDS = 30
 WIDTHS = (1280, 390)
 LOCALES = ("en", "es", "vi")
 ALLOWED_TOOLS = "mcp__playwright,Read,Write"
-DISALLOWED_TOOLS = "mcp__playwright__browser_file_upload,mcp__playwright__browser_install"
+DISALLOWED_TOOLS = ",".join(
+    f"mcp__playwright__browser_{name}"
+    for name in ("file_upload", "install", "drop", "run_code_unsafe")
+)
 PROMPT_FILE = Path(__file__).with_name("qa_prompt.md")
 QA_MODEL = "sonnet"
 MIN_AGENT_MINUTES = 7
@@ -90,6 +93,8 @@ RETEST_STEPS_RULE = (
     "report shows the proof under that retest.",
 )
 SCREENSHOT_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp")
+#: A screenshot a walked entry's notes name as ``evidence/<file>``; it counts only when that file is in the run's folder.
+NOTED_EVIDENCE = re.compile(r"evidence/[A-Za-z0-9._-]+\.(?:jpg|jpeg|png|webp)")
 
 
 class QaFailure(Exception):
@@ -158,6 +163,7 @@ class Charter:
     plan_required: bool = False
     topics: int = 0
     headings: tuple[str, ...] = ()
+    earlier: str = ""
 
 
 def read_secrets(path: str | None, keys: tuple[str, ...]) -> dict[str, str]:
@@ -189,7 +195,7 @@ def allowed_origins(qa: Qa, values: dict[str, str]) -> tuple[str, ...]:
 
 
 def mcp_config(evidence: Path, npx: str, origins: tuple[str, ...]) -> dict[str, Any]:
-    """Returns the MCP config: the pinned Playwright MCP, isolated, headless, held to `origins`."""
+    """Returns the MCP config: the pinned Playwright MCP, isolated, headless, no action snapshot, held to `origins`."""
     return {
         "mcpServers": {
             "playwright": {
@@ -199,6 +205,8 @@ def mcp_config(evidence: Path, npx: str, origins: tuple[str, ...]) -> dict[str, 
                     f"@playwright/mcp@{MCP_VERSION}",
                     "--isolated",
                     "--headless",
+                    "--snapshot-mode",
+                    "none",
                     "--viewport-size",
                     f"{WIDTHS[0]}x800",
                     "--output-dir",
@@ -544,6 +552,55 @@ def combined_result(results: list[dict[str, Any] | None]) -> dict[str, Any] | No
     }
 
 
+def earlier_findings(carried: list[Merged], minor: list[Merged], must_retest: list[Merged]) -> str:
+    """Returns the charter's sections on earlier open findings, empty when there are none."""
+    lines: list[str] = []
+    if carried:
+        lines += [
+            "## Earlier findings to re-check",
+            "",
+            "Answer each with a `walked` entry whose `flow` is `retest <id>` and whose `result` is",
+            "`fixed`, `still_present` or `cannot_reproduce`. `fixed` counts only with at least one",
+            "screenshot of this run proving the steps now work, in `evidence`; when unsure use",
+            "`cannot_reproduce`: the finding then stays open. Never list an earlier finding under",
+            "`findings`. A finding of a backend log (`L-` id) is also checked against the stack log.",
+            *RETEST_STEPS_RULE,
+            "",
+        ]
+        for item in carried:
+            f = item.finding
+            need = "required" if item in must_retest else "optional"
+            lines += [
+                f"### {_code(f'retest {f.id}')} [{f.severity}] {f.title} ({need})",
+                f"Area: {f.area}. Expected: {f.expected} Actual then: {f.actual}",
+                *[f"{n}. {step}" for n, step in enumerate(f.steps, start=1)],
+                "",
+            ]
+    if minor:
+        lines += [
+            "## Earlier P2 and P3 findings: known, not re-checked",
+            "",
+            "The session fixes these without another run. Do not re-check them, do not answer",
+            "them with a `retest` entry and never file them again, under their id or a new one,",
+            "even when you run into one while walking:",
+            "",
+            *[f"- `{m.finding.id}` [{m.finding.severity}] {m.finding.title}" for m in minor],
+            "",
+        ]
+    return "\n".join(lines)
+
+
+def prompt_earlier(charter: Charter) -> str:
+    """Returns the earlier findings appended to every agent's prompt, empty when there are none.
+
+    The charter can outgrow one Read, so the findings an agent re-checks or must never file again
+    also travel in the prompt itself.
+    """
+    if not charter.earlier:
+        return ""
+    return "\n\nEARLIER FINDINGS OF THIS CYCLE (also in charter.md):\n\n" + charter.earlier
+
+
 def build_charter(box: Sandbox, request: Request, cfg: Config, previous: list[Merged]) -> Charter:
     """Builds charter.md from the feature, plan, diff, journeys, earlier findings and accounts.
 
@@ -587,6 +644,7 @@ def build_charter(box: Sandbox, request: Request, cfg: Config, previous: list[Me
         (retest_label[m.finding.id], "earlier finding that still blocks") for m in must_retest
     ]
     required = tuple(dict.fromkeys(label for label, _ in kinds))
+    earlier = earlier_findings(carried, minor, must_retest)
     lines = [
         f"# QA charter: {request.feature}",
         "",
@@ -696,6 +754,7 @@ def build_charter(box: Sandbox, request: Request, cfg: Config, previous: list[Me
             else []
         ),
         "",
+        *([earlier, ""] if earlier else []),
         "## Feature plan",
         "",
         plan_text(box, request.plan),
@@ -711,38 +770,6 @@ def build_charter(box: Sandbox, request: Request, cfg: Config, previous: list[Me
         *[f"- {name}" for name in changed],
         "",
     ]
-    if carried:
-        lines += [
-            "## Earlier findings to re-check",
-            "",
-            "Answer each with a `walked` entry whose `flow` is `retest <id>` and whose `result` is",
-            "`fixed`, `still_present` or `cannot_reproduce`. `fixed` counts only with at least one",
-            "screenshot of this run proving the steps now work, in `evidence`; when unsure use",
-            "`cannot_reproduce`: the finding then stays open. Never list an earlier finding under",
-            "`findings`. A finding of a backend log (`L-` id) is also checked against the stack log.",
-            *RETEST_STEPS_RULE,
-            "",
-        ]
-        for item in carried:
-            f = item.finding
-            need = "required" if item in must_retest else "optional"
-            lines += [
-                f"### {_code(retest_label[f.id])} [{f.severity}] {f.title} ({need})",
-                f"Area: {f.area}. Expected: {f.expected} Actual then: {f.actual}",
-                *[f"{n}. {step}" for n, step in enumerate(f.steps, start=1)],
-                "",
-            ]
-    if minor:
-        lines += [
-            "## Earlier P2 and P3 findings: known, not re-checked",
-            "",
-            "The session fixes these without another run. Do not re-check them, do not answer",
-            "them with a `retest` entry and never file them again, under their id or a new one,",
-            "even when you run into one while walking:",
-            "",
-            *[f"- `{m.finding.id}` [{m.finding.severity}] {m.finding.title}" for m in minor],
-            "",
-        ]
     next_finding, next_improvement = next_ids(previous)
     lines += [
         f"Next free finding id: {next_finding}. Next free improvement id: {next_improvement}.",
@@ -752,7 +779,7 @@ def build_charter(box: Sandbox, request: Request, cfg: Config, previous: list[Me
         notes,
         "",
     ]
-    return Charter("\n".join(lines), required, has_plan, topic_count, headings)
+    return Charter("\n".join(lines), required, has_plan, topic_count, headings, earlier)
 
 
 def _group_alive(pgid: int) -> bool:
@@ -764,17 +791,24 @@ def _group_alive(pgid: int) -> bool:
     return True
 
 
+def _signal_group(pgid: int, sig: int) -> None:
+    """Sends `sig` to group `pgid`; a group whose last process exited meanwhile is already
+    stopped."""
+    try:
+        os.killpg(pgid, sig)
+    except ProcessLookupError:
+        return
+
+
 def _terminate_group(child: "subprocess.Popen[bytes]") -> None:
     """Stops a process group: SIGTERM, a grace period, then SIGKILL for whatever is left."""
     pgid = child.pid
-    if _group_alive(pgid):
-        os.killpg(pgid, signal.SIGTERM)
+    _signal_group(pgid, signal.SIGTERM)
     deadline = time.monotonic() + GRACE_SECONDS
     while time.monotonic() < deadline and _group_alive(pgid):
         child.poll()
         time.sleep(0.2)
-    if _group_alive(pgid):
-        os.killpg(pgid, signal.SIGKILL)
+    _signal_group(pgid, signal.SIGKILL)
     child.wait()
 
 
@@ -1594,12 +1628,18 @@ def _carry(
 ) -> tuple[Finding, str]:
     """Returns an earlier open finding as this run records it, and a note when a claim failed.
 
-    It becomes `fixed` only when the agent reported it `fixed` with a screenshot of this run (in `evidence` or a step), on a
-    tree other than the one it was last seen on, and, for a log finding, when its signature is
-    gone from this run's log window. Anything else keeps it open.
+    It becomes `fixed` only when the agent reported it `fixed` with a screenshot of this run (in `evidence`, a step, or
+    named as ``evidence/<file>`` in its notes: YED-76 runs dbcd to 0088 wrote the proof there five times and the fix was
+    kept open each time), on a tree other than the one it was last seen on, and, for a log finding, when its signature
+    is gone from this run's log window. A name counts only when the file is in this run's evidence folder. Anything else
+    keeps it open.
     """
     finding = item.finding
-    names = [*answer.evidence, *(step.screenshot for step in answer.steps)] if answer else []
+    names = (
+        [*answer.evidence, *(step.screenshot for step in answer.steps), *NOTED_EVIDENCE.findall(answer.notes or "")]
+        if answer
+        else []
+    )
     proofs = [_resolve_evidence(name, evidence) for name in dict.fromkeys(names)]
     shown = [p for p in proofs if p is not None]
     kept = replace(finding, status="open", evidence=[str(p) for p in shown])
@@ -1917,7 +1957,7 @@ def run_qa(box: Sandbox, cfg: Config, request: Request) -> QaOutcome:
             atomic_write(qa_dir / "mcp.json", json.dumps(mcp, indent=2) + "\n")
             stack_log = logs / "qa-stack.log"
             try:
-                sandbox.start_postgres(box, cfg, logs / "setup-qa.log", cfg.timeouts["setup"] * 60)
+                sandbox.start_lane(box, cfg, logs / "setup-qa.log", cfg.timeouts["setup"] * 60)
             except SystemExit as exc:
                 raise QaFailure(str(exc)) from exc
             endpoint: twins.Endpoint | None = None
@@ -1993,6 +2033,7 @@ def run_qa(box: Sandbox, cfg: Config, request: Request) -> QaOutcome:
                         _note: str = note,
                         _when: datetime = deadline,
                         _turns: int = turns,
+                        _earlier: str = prompt_earlier(charter),
                     ) -> list[str]:
                         """Returns the jailed agent command, its prompt followed by `extra`."""
                         return box.wrap(
@@ -2000,7 +2041,10 @@ def run_qa(box: Sandbox, cfg: Config, request: Request) -> QaOutcome:
                             jail.command(
                                 claude_command(
                                     claude,
-                                    render_prompt(qa, box.values, _when, _turns) + extra + _note,
+                                    render_prompt(qa, box.values, _when, _turns)
+                                    + extra
+                                    + _note
+                                    + _earlier,
                                     qa_dir / "mcp.json",
                                     _turns,
                                     qa.max_cost_usd,

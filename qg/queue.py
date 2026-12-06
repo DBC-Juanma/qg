@@ -63,7 +63,7 @@ def stage_text(stage: StageState) -> str:
 
 @dataclass
 class Request:
-    """What was asked for one run, with the validated verify.yml it will use; never changes."""
+    """What was asked for one run, with the validated verify.json it will use; never changes."""
 
     id: str
     repo: str
@@ -301,7 +301,8 @@ def snapshot() -> Iterator[None]:
     """Serves every `list_runs()` inside the block from one read of the disk.
 
     For a read-only command (`qg status`) that asks for the runs hundreds of times while it
-    renders; the runner, which needs fresh state on every poll, never enters it.
+    renders; the runner, which needs fresh state on every poll, enters it only to plan a prune,
+    under the queue lock, where the states cannot change.
     """
     global _SNAPSHOT
     _SNAPSHOT = _read_runs()

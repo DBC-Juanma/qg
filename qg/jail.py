@@ -18,6 +18,7 @@ READ_ONLY = (Path("/usr"), Path("/etc"), Path("/opt"))
 TOP_LEVEL_LINKS = ("bin", "lib", "lib64")
 RESOLVER = Path("/run/systemd/resolve")
 SAFE_PATH = ("/usr/local/bin", "/usr/bin", "/bin")
+MASKED = (".qg/audit-memory.json",)
 LOGIN_MARGIN_SECONDS = 900
 REFRESH_BUDGET_USD = "0.05"
 REFRESH_WINDOW_SECONDS = 270
@@ -30,6 +31,7 @@ ROTATION_WAIT_SECONDS = SWITCH_WAIT_SECONDS
 REAL_EXPIRY_MS = 10**12
 LIMIT_TRANSCRIPT = Path("projects") / "-qg-qa" / "limits.jsonl"
 DEFAULT_LIMIT_TEXT = "You've hit your session limit"
+LIMIT_API_ERROR = "usage_limit_reached"
 
 
 class JailError(Exception):
@@ -246,13 +248,16 @@ def signal_limit(text: str, *, clock: Callable[[], float] = time.time) -> None:
     """Tells the account rotator an account hit its limit, the one way it learns of it.
 
     The rotator reads limit errors from the transcripts under the live config dir and never
-    from the jail's HOME, so one synthetic error entry is appended to a transcript there.
+    from the jail's HOME, so one synthetic error entry is appended to a transcript there. It
+    reads Claude Code's structured fields only, never the text, so the entry carries them.
     """
     file = live_config_dir() / LIMIT_TRANSCRIPT
     file.parent.mkdir(parents=True, exist_ok=True)
     entry = {
         "type": "assistant",
         "isApiErrorMessage": True,
+        "apiError": LIMIT_API_ERROR,
+        "error": "rate_limit",
         "uuid": str(uuid.uuid4()),
         "timestamp": datetime.fromtimestamp(clock(), tz=UTC).isoformat(),
         "message": {
@@ -262,6 +267,14 @@ def signal_limit(text: str, *, clock: Callable[[], float] = time.time) -> None:
     }
     with file.open("a") as handle:
         handle.write(json.dumps(entry) + "\n")
+
+
+def live_token() -> str | None:
+    """Returns the access token of the live login, None when there is no usable login."""
+    try:
+        return _read_login().get("accessToken")
+    except JailError:
+        return None
 
 
 def wait_for_new_login(
@@ -316,7 +329,7 @@ def command(
     `readable` directories.
     Read-write: the agent's working directory (read-only when `workdir_writable` is false) and the `writable` directories, which must exist, a fresh HOME (its .claude read-only)
     and an npm cache mounted as $HOME/.npm. A new /tmp, /proc and /dev; the network is shared;
-    pid and ipc are not.
+    pid and ipc are not. Each MASKED file of the working directory reads as empty.
     """
     args = [BWRAP, "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--share-net"]
     for root in READ_ONLY:
@@ -342,6 +355,9 @@ def command(
         if not path.is_dir():
             raise JailError(f"{path} does not exist: the jail will not start without it")
         args += ["--bind", str(path), str(path)]
+    for name in MASKED:
+        if (workdir / name).is_file():
+            args += ["--ro-bind", "/dev/null", str(workdir / name)]
     config = home / ".claude"
     if not config.is_dir():
         raise JailError(f"{config} does not exist: the jail will not start without it")

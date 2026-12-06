@@ -38,10 +38,11 @@ def fingerprint(
 ) -> str:
     """Returns the hash of everything that decides what a stage proves for a verified tree.
 
-    The tree, the stage's commands from the protected configuration, the dependency and database
-    configuration, the env allowlist, and for Playwright the specs and for the QA pass its whole
-    configuration and the plan text, and for backend and frontend the affected-test mapping and
-    the tests it selected, and for static its rules and their profile when verify.yml sets them.
+    The tree, the stage's commands from the protected configuration, the dependency, database
+    and container configuration, the env allowlist, and for Playwright the specs and for the QA
+    pass its whole configuration and the plan text, and for backend and frontend the
+    affected-test mapping and the tests it selected, and for static its rules and their profile
+    when verify.json sets them.
     """
     extra: object = None
     if stage == "playwright":
@@ -56,11 +57,19 @@ def fingerprint(
         "stage": stage,
         "tree": tree,
         "env": sorted(ENV_ALLOWED),
-        "deps": asdict(cfg.deps),
-        "postgres": asdict(cfg.postgres),
+        "deps": {
+            "python_sync": cfg.deps.python_sync,
+            "node_packages": cfg.deps.node_packages,
+            "node_install": cfg.deps.node_install,
+        },
+        "postgres": asdict(cfg.postgres) if cfg.postgres else None,
         "commands": list(cfg.commands(stage)) if stage in COMMAND_STAGES else [],
         "extra": extra,
     }
+    if cfg.deps.setup:
+        body["setup"] = list(cfg.deps.setup)
+    if cfg.containers:
+        body["containers"] = [asdict(container) for container in cfg.containers]
     return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
 
 

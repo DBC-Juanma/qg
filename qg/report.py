@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from qg import config, cycles, paths, phase_scope, queue, redact, release
+from qg import acs, checkers, config, cycles, paths, phase_scope, queue, redact, release
 from qg.config import Policy
 from qg.proc import KILL_CODES
 from qg.queue import Request, RunState, StageState
@@ -442,13 +442,15 @@ def warnings_of(state: RunState) -> list[str]:
 
     A QA stage that walked part of its plan and then failed (for a release, each such phase) is
     `QA incomplete`; one that walked nothing blocks instead (see `judge`). A Playwright test that
-    failed and then passed every rerun is `Playwright flaky`. A verification that left out
-    the QA its policy asks for says so first (`QA_LEFT_OUT`).
+    failed and then passed every rerun is `Playwright flaky`. A way the change weakens a checker
+    (`checkers`) is `Checker weakened`. A verification that left out
+    the QA its policy asks for says so first (`QA_LEFT_OUT`), and a phase closed with QA and no
+    tagged scenario says `NO_CRITERIA`.
     """
     if state.status not in ("passed", "failed"):
         return []
     stages = release.effective_stages(state)
-    found = [notice] if (notice := qa_notice(state)) else []
+    found = [notice for notice in (qa_notice(state), criteria_notice(state)) if notice]
     if state.mode == "release":
         if incomplete := release.partial(state, release.children(state.id)):
             found.append(f"QA incomplete: {', '.join(incomplete)}")
@@ -462,6 +464,8 @@ def warnings_of(state: RunState) -> list[str]:
         for line, label in flakes.items()
         if release.rerun_passed(label)
     ]
+    weakened = checkers.read(paths.run_dir(state.id))
+    found += [f"Checker weakened: {line}" for line in checkers.warnings(weakened)]
     return found
 
 
@@ -533,10 +537,30 @@ def qa_notice(state: RunState) -> str:
     empty for any other run."""
     if state.mode != "verify" or "qa" in state.stage_set:
         return ""
-    cfg = config.parse(queue.load_request(state.id).config, f"request of run {state.id}")
-    if not qa_left_out(state, cfg.policy(state.env)):
+    policy = config.stored_policy(
+        queue.load_request(state.id).config, state.env, f"request of run {state.id}"
+    )
+    if not qa_left_out(state, policy):
         return ""
     return QA_LEFT_OUT.format(stages=", ".join(state.stage_set))
+
+
+NO_CRITERIA = (
+    "No acceptance criteria: no scenario under {features} and no Playwright test carries a "
+    "@{prd}-{phase}-ACnn tag, so this phase closes against no written criterion (the qg skill "
+    "says how to write them)."
+)
+
+
+def criteria_notice(state: RunState) -> str:
+    """Returns the NO_CRITERIA notice of a run with QA whose PRD phase has no tagged scenario,
+    empty for any other run."""
+    if "qa" not in state.stage_set or not cycles.exists(state.cycle):
+        return ""
+    cycle = cycles.load(state.cycle)
+    if not cycle.prd or acs.scan(state.repo, state.sha, cycle.prd, cycle.phase):
+        return ""
+    return NO_CRITERIA.format(features=acs.FEATURES_DIR, prd=cycle.prd, phase=cycle.phase)
 
 
 def verdict_of(state: RunState, request: Request) -> tuple[str, list[str]]:
@@ -591,6 +615,25 @@ def covering_run(repo: str, tree: str, stage_set: list[str], policy: Policy) -> 
         ):
             return run
     return None
+
+
+def deploy_notes(run: RunState) -> tuple[list[str], list[str]]:
+    """Returns what a run let through when its commit was deployed: the open, undismissed
+    findings of its tree (acknowledged P1s included), and its warnings; a release counts its
+    phase runs too. Each finding reads `P2 F-003 title`."""
+    runs = [run, *release.children(run.id)] if run.mode == "release" else [run]
+    live: dict[tuple[str, str], Located] = {}
+    for each in runs:
+        for item in _live(tree_findings(each)):
+            live[(item.cycle, item.finding.id)] = item
+    ordered = sorted((i.finding for i in live.values()), key=lambda f: (f.severity, f.id))
+    return [note_of(f) for f in ordered], [w for each in runs for w in warnings_of(each)]
+
+
+def note_of(finding: Finding) -> str:
+    """Returns how a deploy record names a finding it let through: `P2 F-003 title`."""
+    acknowledged = " (acknowledged)" if finding.acknowledged is not None else ""
+    return f"{finding.severity} {finding.id} {finding.title}{acknowledged}"
 
 
 def best_run(repo: str, tree: str, policy: Policy) -> tuple[RunState | None, list[str]]:
@@ -723,6 +766,12 @@ def _audited(state: RunState) -> list[str]:
         lines += ["", "Symbolic links, not followed:", ""] + [
             f"- {name}" for name in audit["links"]
         ]
+    left_out = audit.get("ignored", [])
+    if left_out:
+        lines += ["", f"Left out by .qgignore ({len(left_out)} file(s)):", ""]
+        lines += [f"- {name}" for name in left_out[:UNREVIEWED_SHOWN]]
+        if len(left_out) > UNREVIEWED_SHOWN:
+            lines.append(f"- … {len(left_out) - UNREVIEWED_SHOWN} more in audit/audit.json")
     if audit["no_code"]:
         lines += ["", "Commits with no reviewed file (tests, documents, tooling):", ""]
         lines += [f"- {commit}" for commit in audit["no_code"]]
@@ -730,7 +779,12 @@ def _audited(state: RunState) -> list[str]:
         lines += ["", f"### {lens}", ""]
         lines += [
             f"{found['read']} part(s) read one by one to their last line, {found['earlier']} "
-            "skipped: an earlier run audited them.",
+            "skipped: an earlier run audited them"
+            + (
+                f", {found['deferred']} deferred to the next night: the time limit passed."
+                if found.get("deferred")
+                else "."
+            ),
             "",
         ]
         if found["queued"]:
@@ -766,10 +820,10 @@ def _markdown(
         f"- verified tree: `{state.tree}`",
         f"- feature: {state.feature}",
         f"- cycle: `{state.cycle}`",
-        f"- verify.yml: `{state.config_ref}` @ `{state.config_sha}` (protected ref)",
+        f"- verify.json: `{state.config_ref}` @ `{state.config_sha}` (protected ref)",
     ]
     if state.config_branch_differs:
-        lines.append("- verify.yml changed in this branch: not used")
+        lines.append("- verify.json changed in this branch: not used")
     if state.base:
         lines.append(f"- base: `{state.base}`")
     else:
@@ -783,7 +837,8 @@ def _markdown(
             f"- to take it: `git cherry-pick {state.sha}`; this run's suite ran on it"
             if state.mode == "nightly"
             else f"- **merge `{name}` into `{state.branch}` (fast-forward) before deploying**: "
-            "`qg check` passes only for the verified tree"
+            "`qg check` passes only for the verified tree or its clean merge with the branch it is "
+            "merged into"
         )
     if state.retest_of:
         lines.append(f"- retest of: `{state.retest_of}`")
@@ -831,6 +886,7 @@ def _markdown(
                     lines.append(f"  - {note}")
                 lines += [f"  - {note}" for note in probe_notes(f)]
             lines.append("")
+    lines += spec_review_lines(state.id)
     lines += ["", "## Files", "", f"- state: {paths.state_file(state.id)}"]
     lines.append(f"- report: {paths.report_json(state.id)}")
     lines.append(f"- executor log: {paths.run_dir(state.id) / 'executor.log'}")
@@ -931,6 +987,24 @@ def _stage_times(state: RunState) -> str:
         if stage.started
     ]
     return ", ".join(parts) or "-"
+
+
+def spec_review_lines(run_id: str) -> list[str]:
+    """Returns the report section of the run's spec review, empty when none ran (report only)."""
+    file = paths.run_dir(run_id) / "spec" / "review.json"
+    if not file.is_file():
+        return []
+    review = json.loads(file.read_text())
+    lines = ["", "## Spec review (report only, never the verdict)", ""]
+    if not review["findings"]:
+        lines.append("Nothing missing, partial, wrong or unasked.")
+    for item in review["findings"]:
+        said = f" ({item['criterion']})" if item["criterion"] else ""
+        lines.append(f"- {item['kind']}{said}: {item['what']}")
+        lines += [f"  - spec: {item['quote']}"] if item["quote"] else []
+        lines += [f"  - code: {', '.join(item['where'])}"] if item["where"] else []
+    lines += [f"- problem: {note}" for note in review["problems"]]
+    return lines
 
 
 def render_board(runs: list[RunState]) -> str:

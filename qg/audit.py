@@ -2,20 +2,24 @@
 confined agent per commit part not audited before, then a refuter that tries to disprove that
 part's findings; what it confirms goes to the queue, what it refutes only to the report, and the
 part goes to the ledger so no later night reads it again. Nothing is capped but the time a hung
-agent or audit may take, and reaching it fails the audit."""
+agent or audit may take: reaching it fails the audit in the security lens, which runs first, and
+defers the parts every other lens has left to the next night, whose audit starts from the same
+base while it is at most CARRY_DAYS old."""
 
 import fnmatch
 import json
 import re
 import shutil
+import tempfile
 import time
 import urllib.request
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 from qg import agent as agents
-from qg import backlog, git, jail, paths, proc, redact
+from qg import backlog, config, git, jail, languages, paths, proc, queue, redact
 from qg.config import Config
 from qg.sandbox import Sandbox, base_env
 from qg.util import atomic_write, fill, now_iso
@@ -28,6 +32,7 @@ SEVERITIES = ("P0", "P1", "P2", "P3")
 CONFIRMED, REFUTED = "confirmed", "refuted"
 TOOL_SECONDS = 600
 CHUNK_FILES = 25
+CHUNK_LINES = 3000
 REFUTE_BATCH = 8
 AGENT_MINUTES = 30
 READ_ATTEMPTS = 3
@@ -35,9 +40,13 @@ NUMBERED = re.compile(r"^\s*(\d+)\t(.*)$", re.MULTILINE)
 READ_LINE_CHARS = 2000
 FOLD_CHARS = 1000
 SHOWN_WHOLE = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf")
+PYTHON_SUFFIXES = (".py",)
+WEB_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".mjs")
+BACKEND_SUFFIXES = (*PYTHON_SUFFIXES, *languages.SUFFIXES)
+SOURCE_SUFFIXES = (*PYTHON_SUFFIXES, *WEB_SUFFIXES, *languages.SUFFIXES)
 SEMGREP_PACKS = ("python", "fastapi", "typescript", "react", "sql-injection", "jwt")
 SEMGREP_URL = "https://semgrep.dev/c/p/{pack}"
-SEMGREP_SUFFIXES = (".py", ".ts", ".tsx", ".js", ".jsx", ".mjs")
+SEMGREP_SUFFIXES = (*PYTHON_SUFFIXES, *WEB_SUFFIXES)
 RUFF_RULES = ("S", "PERF")
 LOCKFILES = (
     "uv.lock",
@@ -46,10 +55,45 @@ LOCKFILES = (
     "yarn.lock",
     "package-lock.json",
     "pnpm-lock.yaml",
+    "Cargo.lock",
+    "go.mod",
 )
+IGNORE_FILE = ".qgignore"
+GIT = ("git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false")
 TOOLS = ("ruff", "semgrep", "gitleaks", "osv-scanner")
 NEW_FILE = re.compile(r"^\+\+\+ b/(.+)$", re.MULTILINE)
 RULE = re.compile(r"^[a-z0-9][a-z0-9-]{1,63}$")
+SECURITY = "security"
+DOCS_FILE = "docs.txt"
+POLICIES_FILE = "policies.txt"
+POLICY_NAMES = (
+    "Content-Security-Policy",
+    "Access-Control-Allow-Origin",
+    "Strict-Transport-Security",
+    "X-Frame-Options",
+    "frame-ancestors",
+    "CORSMiddleware",
+    "allow_origins",
+    "ALLOWED_HOSTS",
+    "TrustedHostMiddleware",
+    "CSRF_TRUSTED_ORIGINS",
+    "SESSION_COOKIE_",
+    "SameSite",
+)
+TEST_DIRS = {"tests", "test", "__tests__", "spec", "e2e"}
+TEST_NAME = re.compile(r"(^test_|_test\.|\.test\.|\.spec\.)")
+DEFAULT_DOC = "CLAUDE.md"
+BASIS_LENSES = ("architecture", "practices")
+GENERIC = "generic"
+DOCUMENTED = re.compile(r"^documented: (\S+):(\d+)$")
+CARRY_DAYS = 7
+LENS_SUFFIXES = {
+    "architecture": SOURCE_SUFFIXES,
+    "practices": SOURCE_SUFFIXES,
+    "api": BACKEND_SUFFIXES,
+    "concurrency": BACKEND_SUFFIXES,
+    "performance": BACKEND_SUFFIXES,
+}
 
 
 class AuditFailure(Exception):
@@ -58,6 +102,18 @@ class AuditFailure(Exception):
 
 class UnitFailure(AuditFailure):
     """A reason one unit cannot be finished; the lens goes on with the others and fails after."""
+
+
+class NoFindings(UnitFailure):
+    """A lens agent ended without a valid findings file; `cost` is what its run cost."""
+
+    def __init__(self, text: str, cost: float) -> None:
+        super().__init__(text)
+        self.cost = cost
+
+
+class OutOfTime(AuditFailure):
+    """The audit's time limit passed: a failure in the security lens, a deferral in the others."""
 
 
 @dataclass(frozen=True)
@@ -118,16 +174,18 @@ def rule_files() -> list[Path]:
 def added_by_file(diff: str) -> dict[str, set[int]]:
     """Returns, per file of a unified diff with no context, the new-side lines it adds."""
     heads = list(NEW_FILE.finditer(diff))
-    ends = [head.start() for head in heads[1:]] + [len(diff)]
+    ends = [head.start() for head in heads[1:]] + [len(diff)] * bool(heads)
     return {
         head.group(1): git.added_lines(diff[head.end() : end])
         for head, end in zip(heads, ends, strict=True)
     }
 
 
-def _tool(command: list[str], src: Path, ok: tuple[int, ...] = (0,)) -> str:
-    """Runs a deterministic tool in the sandbox checkout and returns its stdout."""
-    result = proc.run(command, cwd=src, env=base_env(), timeout=TOOL_SECONDS)
+def _tool(
+    command: list[str], src: Path, ok: tuple[int, ...] = (0,), env: dict[str, str] | None = None
+) -> str:
+    """Runs a tool in `src` with `env` added to the allowlisted environment; returns its stdout."""
+    result = proc.run(command, cwd=src, env=base_env() | (env or {}), timeout=TOOL_SECONDS)
     if result.returncode not in ok:
         raise AuditFailure(
             f"{command[0]} failed ({result.returncode}): {result.stderr.strip()[:300]}"
@@ -194,6 +252,35 @@ def semgrep_hits(src: Path, files: list[str], added: dict[str, set[int]]) -> lis
             rule = item["check_id"].rsplit(".", 1)[-1]
             hits.append(Hit("semgrep", name, line, rule, item["extra"]["message"].strip()))
     return hits
+
+
+def ignored(repo: str, sha: str) -> set[str]:
+    """Returns the files of `sha` the protected ref's .qgignore matches, by git; none without it."""
+    protected = git.resolve_commit(repo, config.protected_ref(repo))
+    patterns = git.show(repo, protected, IGNORE_FILE)
+    if patterns is None:
+        return set()
+    with tempfile.TemporaryDirectory(prefix="qg-qgignore-") as scratch:
+        listed = Path(scratch) / "patterns"
+        listed.write_text(patterns)
+        index = {"GIT_INDEX_FILE": str(Path(scratch) / "index")}
+        _tool([*GIT, "-C", repo, "read-tree", sha], Path(scratch), env=index)
+        raw = _tool(
+            [
+                *GIT,
+                "-C",
+                repo,
+                f"--work-tree={scratch}",
+                "ls-files",
+                "-z",
+                "--cached",
+                "--ignored",
+                f"--exclude-from={listed}",
+            ],
+            Path(scratch),
+            env=index,
+        )
+    return {name for name in raw.split("\0") if name}
 
 
 def gitleaks_hits(src: Path, base: str, sha: str, out: Path) -> list[Hit]:
@@ -308,9 +395,23 @@ def read_findings(path: Path, src: Path, lens: str) -> list[dict]:
             raise AuditFailure(f"{where}: `rule` must be a lowercase-hyphen slug")
         if not (src / found["file"]).is_file():
             raise AuditFailure(f"{where}: {found['file']} is not a file of the checkout")
+        if lens in BASIS_LENSES:
+            found["basis"] = _basis(raw, where, src)
         findings.append({**found, "line": line})
     findings.sort(key=lambda found: SEVERITIES.index(found["severity"]))
     return findings
+
+
+def _basis(raw: dict, where: str, src: Path) -> str:
+    """Returns a finding's `basis`: `generic`, or `documented: <file>:<line>` naming a file of
+    the checkout."""
+    basis = _text(raw, "basis", where)
+    documented = DOCUMENTED.match(basis)
+    if basis != GENERIC and not documented:
+        raise AuditFailure(f"{where}: `basis` must be `{GENERIC}` or `documented: <file>:<line>`")
+    if documented and not (src / documented.group(1)).is_file():
+        raise AuditFailure(f"{where}: `basis` names {documented.group(1)}, not a file")
+    return basis
 
 
 def read_verdicts(path: Path, count: int) -> dict[int, dict[str, str]]:
@@ -358,7 +459,10 @@ def queue_item(lens: str, found: dict, severity: str, secrets: tuple[str, ...]) 
         when="",
         lens=lens,
         severity=severity,
-        evidence=redact.clean(found["evidence"], secrets),
+        evidence=redact.clean(
+            found["evidence"] + (f" (basis: {found['basis']})" if "basis" in found else ""),
+            secrets,
+        ),
         fix=redact.clean(found["fix"], secrets),
         key=finding_key(lens, found),
     )
@@ -372,6 +476,30 @@ def known_block(items: list[backlog.Item], lens: str) -> str:
         if item.lens == lens and item.status != backlog.DONE
     ]
     return "\n".join(listed) if listed else "None yet."
+
+
+def line_count(repo: str, sha: str, name: str) -> int:
+    """Returns how many lines `name` holds at `sha`; 0 when the commit deletes it."""
+    shown = git.show(repo, sha, name)
+    return 0 if shown is None else shown.count("\n") + 1
+
+
+def pack(names: list[str], lines: Callable[[str], int]) -> list[list[str]]:
+    """Returns `names` in order, cut into parts of at most CHUNK_FILES files and CHUNK_LINES
+    lines; a file longer than CHUNK_LINES is a part of its own."""
+    parts: list[list[str]] = []
+    current: list[str] = []
+    held = 0
+    for name in names:
+        size = lines(name)
+        if current and (len(current) == CHUNK_FILES or held + size > CHUNK_LINES):
+            parts.append(current)
+            current, held = [], 0
+        current.append(name)
+        held += size
+    if current:
+        parts.append(current)
+    return parts
 
 
 def units(repo: str, base: str, sha: str, files: list[str]) -> tuple[list[Unit], list[str]]:
@@ -389,7 +517,7 @@ def units(repo: str, base: str, sha: str, files: list[str]) -> tuple[list[Unit],
         if not mine:
             no_code.append(f"{commit[:9]} {subject}")
             continue
-        chunks = [mine[i : i + CHUNK_FILES] for i in range(0, len(mine), CHUNK_FILES)]
+        chunks = pack(mine, lambda name, at=commit: line_count(repo, at, name))
         found += [
             Unit(commit, subject, tuple(chunk), others, number, len(chunks))
             for number, chunk in enumerate(chunks, 1)
@@ -457,7 +585,7 @@ def _remaining(deadline: float) -> float:
     """Returns the seconds left before the audit's deadline; fails the audit when none are."""
     left = deadline - time.monotonic()
     if left <= 0:
-        raise AuditFailure("the audit ran out of its time limit")
+        raise OutOfTime("the audit ran out of its time limit")
     return left
 
 
@@ -617,8 +745,20 @@ def _agent(
         retry_on_limit=True,
         model=model,
     )
+    if result.problems and time.monotonic() >= deadline:
+        raise OutOfTime(f"the audit ran out of its time limit during {name}")
     _trusted(result)
     return result
+
+
+def _set_aside(adir: Path, lens: str, index: int, retry: int) -> None:
+    """Renames the agent directories a limited attempt at unit `index` of `lens` left, so the
+    same unit runs again in fresh ones and the failed attempt's logs stay beside them."""
+    owned = [f"{lens}-{kind}{index:02d}" for kind in ("", "claims-", "refuter-")]
+    for path in sorted(adir.iterdir()):
+        mine = any(path.name == p or path.name.startswith(f"{p}-") for p in owned)
+        if path.is_dir() and mine and "-limit" not in path.name:
+            path.rename(path.with_name(f"{path.name}-limit{retry}"))
 
 
 def _own_dir(adir: Path, name: str) -> Path:
@@ -681,6 +821,8 @@ def _review(
             "findings_file": str(findings_file),
             "files": "\n".join(listed),
             "known": known,
+            "docs": (adir / DOCS_FILE).read_text().rstrip("\n"),
+            "policies": (adir / POLICIES_FILE).read_text().rstrip("\n"),
         },
     )
     agent = _agent(
@@ -696,7 +838,7 @@ def _review(
     try:
         findings = read_findings(findings_file, box.src, lens)
     except AuditFailure as exc:
-        raise UnitFailure(f"{unit.sha[:9]} part {unit.part}: {exc}") from exc
+        raise NoFindings(f"{unit.sha[:9]} part {unit.part}: {exc}", agent.cost_usd or 0.0) from exc
     read = lines_read(agent.output, box.src)
     whole = not folded or not unread_ranges(udir, (long.name,), lines_read(agent.output, udir))
     found = [{**finding, "commit": unit.sha} for finding in findings]
@@ -715,15 +857,26 @@ def _read_unit(
 ) -> tuple[list[dict], float]:
     """Runs the lens over one unit until qg has seen it read every line of every file, at most
     READ_ATTEMPTS runs; returns its findings deduplicated by file, rule and symbol, most severe
-    first, and the cost. A line still unread fails the unit."""
+    first, and the cost. An attempt that left no valid findings file is a run whose reads do not
+    count; a line still unread, or no attempt with a valid file, fails the unit."""
     findings: list[dict] = []
     spent = 0.0
     read = Reads({}, set())
     folded = False
     gaps: dict[str, str] = {}
+    failed: NoFindings | None = None
+    reviewed = False
     for attempt in range(READ_ATTEMPTS):
         name = f"{index:02d}" + (f"-again{attempt}" if attempt else "")
-        said, seen, whole, cost = _review(box, adir, lens, name, unit, hits, known, deadline, gaps)
+        try:
+            said, seen, whole, cost = _review(
+                box, adir, lens, name, unit, hits, known, deadline, gaps
+            )
+        except NoFindings as exc:
+            spent += exc.cost
+            failed = exc
+            continue
+        reviewed = True
         folded = folded or whole
         findings += said
         spent += cost
@@ -731,6 +884,9 @@ def _read_unit(
         gaps = unread_ranges(box.src, unit.files, read, folded)
         if not gaps:
             break
+    if not reviewed:
+        assert failed is not None
+        raise failed
     if gaps:
         left = "; ".join(f"{file} lines {ranges}" for file, ranges in gaps.items())
         raise UnitFailure(
@@ -752,57 +908,117 @@ def _audit_lens(
     hits: list[Hit],
     deadline: float,
     secrets: tuple[str, ...],
-) -> tuple[dict[str, Any], float]:
+) -> tuple[dict[str, Any], float, list[str]]:
     """Runs the lens over the units of `todo`, oldest first, one at a time: reads it whole, has
     the refuter judge its findings that are neither queued nor judged earlier this run, queues
     what it confirms and records the unit in the ledger once each of them has a verdict; returns
-    the lens's part of audit.json and the cost. A unit it cannot finish is left out of the ledger
-    and the lens goes on; after the last unit, the audit fails naming each of them."""
-    said: dict[str, Any] = {"queued": [], "known": 0, "refuted": [], "unverified": []}
+    the lens's part of audit.json, the cost and why each unit it could not finish failed, those
+    units left out of the ledger. Running out of time fails the security lens; any other lens
+    stops and counts the unit it was on and the ones after it as deferred, and treats any other
+    failure of one unit, such as an untrusted agent run, as that unit's alone. A Claude account
+    that cannot run the agent (AccountFailure) waits for the rotator to swap another login in,
+    then the same unit runs again; when none comes before the deadline, every lens stops the
+    same way, its unit and the rest deferred, and the failure is kept in `said["account"]`."""
+    said: dict[str, Any] = {
+        "queued": [],
+        "known": 0,
+        "refuted": [],
+        "unverified": [],
+        "deferred": 0,
+    }
     judged: set[str] = set()
     spent = 0.0
     unfinished: list[str] = []
-    for index, unit in enumerate(todo):
-        items = backlog.load(box.repo)
+    index = 0
+    limited = 0
+    while index < len(todo):
+        unit = todo[index]
         try:
-            found, cost = _read_unit(
-                box, adir, lens, index, unit, hits, known_block(items, lens), deadline
+            spent += _audit_unit(
+                box, adir, lens, index, unit, hits, deadline, secrets, said, judged
             )
         except UnitFailure as exc:
             unfinished.append(str(exc))
-            continue
-        spent += cost
-        keys = {item.key for item in items if item.key}
-        said["known"] += sum(finding_key(lens, one) in keys for one in found)
-        fresh = [one for one in found if finding_key(lens, one) not in keys | judged]
-        verdicts, cost = _refute(box, adir, lens, f"{index:02d}", fresh, deadline)
-        spent += cost
-        judged |= {finding_key(lens, fresh[i]) for i in verdicts}
-        confirmed = [
-            queue_item(lens, one, verdicts[i]["severity"], secrets)
-            for i, one in enumerate(fresh)
-            if verdicts.get(i, {}).get("verdict") == CONFIRMED
-        ]
-        added = backlog.ingest_audit(box.repo, box.run_id, box.sha, confirmed)
-        said["queued"] += [f"[{item.id}] {item.text}" for item in added]
-        said["refuted"] += [
-            redact.clean(
-                f"{one['file']}:{one['line']} {one['title']}; {verdicts[i]['why']}", secrets
-            )
-            for i, one in enumerate(fresh)
-            if verdicts.get(i, {}).get("verdict") == REFUTED
-        ]
-        unjudged = [
-            redact.clean(f"{one['file']}:{one['line']} {one['title']}", secrets)
-            for i, one in enumerate(fresh)
-            if i not in verdicts
-        ]
-        said["unverified"] += unjudged
-        if not unjudged:
-            record(box.repo, lens, unit, box.run_id)
-    if unfinished:
-        raise AuditFailure("; ".join(unfinished))
-    return said, spent
+        except OutOfTime:
+            if lens == SECURITY:
+                raise
+            said["deferred"] = len(todo) - index
+            break
+        except AuditFailure as exc:
+            if lens == SECURITY:
+                raise
+            unfinished.append(f"the {lens} lens on {unit.sha[:9]} part {unit.part}: {exc}")
+        except proc.AccountFailure as exc:
+            if jail.wait_for_new_login(jail.live_token(), deadline - time.monotonic()):
+                limited += 1
+                _set_aside(adir, lens, index, limited)
+                continue
+            said["deferred"] = len(todo) - index
+            said["account"] = str(exc)
+            break
+        index += 1
+    return said, spent, unfinished
+
+
+def _stopped(count: int, account: str) -> dict[str, Any]:
+    """Returns the audit.json part of a lens never started because no account was left: its
+    `count` units deferred."""
+    return {
+        "queued": [],
+        "known": 0,
+        "refuted": [],
+        "unverified": [],
+        "deferred": count,
+        "account": account,
+    }
+
+
+def _audit_unit(
+    box: Sandbox,
+    adir: Path,
+    lens: str,
+    index: int,
+    unit: Unit,
+    hits: list[Hit],
+    deadline: float,
+    secrets: tuple[str, ...],
+    said: dict[str, Any],
+    judged: set[str],
+) -> float:
+    """Reads one unit, has the refuter judge its fresh findings, queues what it confirms, adds
+    the outcome to `said` and the judged keys to `judged`, and records the unit in the ledger
+    when every finding has a verdict; returns the cost."""
+    items = backlog.load(box.repo)
+    found, spent = _read_unit(
+        box, adir, lens, index, unit, hits, known_block(items, lens), deadline
+    )
+    keys = {item.key for item in items if item.key}
+    said["known"] += sum(finding_key(lens, one) in keys for one in found)
+    fresh = [one for one in found if finding_key(lens, one) not in keys | judged]
+    verdicts, cost = _refute(box, adir, lens, f"{index:02d}", fresh, deadline)
+    spent += cost
+    judged |= {finding_key(lens, fresh[i]) for i in verdicts}
+    confirmed = [
+        queue_item(lens, one, verdicts[i]["severity"], secrets)
+        for i, one in enumerate(fresh)
+        if verdicts.get(i, {}).get("verdict") == CONFIRMED
+    ]
+    added = backlog.ingest_audit(box.repo, box.run_id, box.sha, confirmed)
+    said["queued"] += [f"[{item.id}] {item.text}" for item in added]
+    said["refuted"] += [
+        redact.clean(f"{one['file']}:{one['line']} {one['title']}; {verdicts[i]['why']}", secrets)
+        for i, one in enumerate(fresh)
+        if verdicts.get(i, {}).get("verdict") == REFUTED
+    ]
+    unjudged = [
+        redact.clean(f"{one['file']}:{one['line']} {one['title']}", secrets)
+        for i, one in enumerate(fresh)
+        if i not in verdicts
+    ]
+    said["unverified"] += unjudged
+    if not unjudged:
+        record(box.repo, lens, unit, box.run_id)
+    return spent
 
 
 def _refute(
@@ -840,6 +1056,7 @@ def _refute(
                     "lens": lens,
                     "claims_file": str(claims),
                     "verdicts_file": str(verdicts_file),
+                    "docs": (adir / DOCS_FILE).read_text().rstrip("\n"),
                 },
             ),
             name=f"audit-{lens}-refuter-{name}",
@@ -853,22 +1070,115 @@ def _refute(
     return verdicts, spent
 
 
+def documents(src: Path, patterns: tuple[str, ...] | None) -> list[str]:
+    """Returns the repository documents every agent of the night follows, as paths of the
+    checkout `src`: each of `patterns` (paths or globs, each matching at least one file; a
+    directory matched stands for every file under it), or by
+    default the root CLAUDE.md alone, what every agent read before `audit.docs` existed."""
+    if patterns is None:
+        return [DEFAULT_DOC] if _inside(src, DEFAULT_DOC) else []
+    found: list[str] = []
+    for pattern in patterns:
+        hits = [path for path in src.glob(pattern) if ".git" not in path.relative_to(src).parts]
+        within = [inner for path in hits if path.is_dir() for inner in path.rglob("*")]
+        matched = sorted(
+            {
+                str(path.relative_to(src))
+                for path in hits + within
+                if _inside(src, str(path.relative_to(src)))
+            }
+        )
+        if not matched:
+            raise AuditFailure(f"audit.docs: {pattern} matches no file at the audited commit")
+        found += [name for name in matched if name not in found]
+    return found
+
+
+def _inside(src: Path, name: str) -> bool:
+    """Tells whether `name` is a regular file of the checkout, not a link."""
+    path = src / name
+    return path.is_file() and not path.is_symlink()
+
+
+def is_test_path(name: str) -> bool:
+    """Tells whether a path is a test: under a test directory or named as one."""
+    parts = name.split("/")
+    return bool(TEST_DIRS & set(parts[:-1])) or bool(TEST_NAME.search(parts[-1]))
+
+
+def policy_files(repo: str, sha: str, left_out: set[str]) -> list[str]:
+    """Returns the files of `sha` that set a runtime policy (CSP, CORS, allowed hosts, framing,
+    cookies), markdown, tests and the files `left_out` excluded."""
+    pattern = "|".join(re.escape(name) for name in POLICY_NAMES)
+    found = git.grep_files(repo, sha, pattern, ".", ":(exclude)*.md")
+    return [name for name in found if name not in left_out and not is_test_path(name)]
+
+
+def policies_block(names: list[str]) -> str:
+    """Returns the security prompt's list of the repository's runtime policy files."""
+    if not names:
+        return "   - None found: the repository sets no such policy in a tracked file."
+    return "\n".join(f"   - `{name}`" for name in names)
+
+
+def docs_block(names: list[str]) -> str:
+    """Returns the prompts' list of the night's documents."""
+    if not names:
+        return "   - None: the repository documents nothing for this audit."
+    return "\n".join(f"   - `{name}`" for name in names)
+
+
+def lens_files(lens: str, files: list[str]) -> list[str]:
+    """Returns the reviewed files the lens reads: every one for security, else those of its
+    suffixes."""
+    suffixes = LENS_SUFFIXES.get(lens)
+    return files if suffixes is None else [name for name in files if name.endswith(suffixes)]
+
+
+def audit_start(repo: str, base: str) -> str:
+    """Returns where tonight's audit starts: the start of the last nightly audit of `repo` when
+    it deferred parts and that start is an ancestor of `base` at most CARRY_DAYS old, else
+    `base`. The simplify agent keeps reviewing from `base`."""
+    said = [
+        paths.audit_dir(run.id) / "audit.json"
+        for run in queue.list_runs()
+        if run.repo == repo and run.mode == "nightly"
+    ]
+    reports = [json.loads(path.read_text()) for path in said if path.is_file()]
+    if not reports or not reports[-1].get("deferred"):
+        return base
+    start = reports[-1]["base"]
+    age = time.time() - int(git.out(repo, "log", "-1", "--format=%ct", start))
+    if start == base or age > CARRY_DAYS * 86400 or not git.is_ancestor(repo, start, base):
+        return base
+    return start
+
+
 def run(
     box: Sandbox, cfg: Config, base: str, files: list[str], secrets: tuple[str, ...]
 ) -> Audited:
-    """Runs the tools, then each lens unit by unit over the reviewed `files` of base..sha, the
-    units its ledger records left out; queues what the refuter confirms as each unit ends and
-    writes audit/audit.json for the report."""
+    """Runs the tools, then each lens, security first, unit by unit over the files it reads of
+    base..sha, the units its ledger records left out; queues what the refuter confirms as each
+    unit ends and writes audit/audit.json for the report, then fails naming every unit a lens
+    could not finish. When no account was left before the time limit, the lenses after it defer
+    all of theirs, and the audit fails so the run goes on to its other stages."""
     assert cfg.audit is not None
     deadline = time.monotonic() + cfg.audit.time_limit_minutes * 60
     adir = paths.audit_dir(box.run_id)
     adir.mkdir()
     (adir / "units").mkdir()
+    atomic_write(adir / DOCS_FILE, docs_block(documents(box.src, cfg.audit.docs)) + "\n")
     links = [name for name in files if (box.src / name).is_symlink()]
-    files = [name for name in files if name not in links]
+    files = [name for name in files if name not in links and name not in jail.MASKED]
+    left_out = ignored(box.repo, box.sha)
+    skipped = [name for name in files if name in left_out]
+    files = [name for name in files if name not in left_out]
+    policies = policies_block(policy_files(box.repo, box.sha, left_out))
+    atomic_write(adir / POLICIES_FILE, policies + "\n")
     hits = collect(box, base, files, adir)
     atomic_write(adir / "hits.jsonl", _hits_text(hits))
     found_units, no_code = units(box.repo, base, box.sha, files)
+    by_suffix: dict[tuple[str, ...] | None, list[Unit]] = {None: found_units}
     spent = 0.0
     commits = len({unit.sha for unit in found_units})
     report: dict[str, Any] = {
@@ -878,22 +1188,46 @@ def run(
         "units": len(found_units),
         "no_code": no_code,
         "links": links,
+        "ignored": skipped,
+        "base": base,
         "lenses": {},
     }
     notes = []
-    for lens in cfg.audit.lenses:
-        todo = pending(found_units, audited(box.repo, lens))
-        said, cost = _audit_lens(box, adir, lens, todo, hits, deadline, secrets)
+    failures: list[str] = []
+    account = ""
+    for lens in sorted(cfg.audit.lenses, key=lambda name: name != SECURITY):
+        suffixes = LENS_SUFFIXES.get(lens)
+        if suffixes not in by_suffix:
+            by_suffix[suffixes] = units(box.repo, base, box.sha, lens_files(lens, files))[0]
+        mine = by_suffix[suffixes]
+        todo = pending(mine, audited(box.repo, lens))
+        if account:
+            said, cost, unfinished = _stopped(len(todo), account), 0.0, []
+        else:
+            said, cost, unfinished = _audit_lens(box, adir, lens, todo, hits, deadline, secrets)
+        account = said.get("account", "")
         spent += cost
-        said |= {"read": len(todo), "earlier": len(found_units) - len(todo)}
+        failures += unfinished
+        said |= {"read": len(todo) - said["deferred"], "earlier": len(mine) - len(todo)}
         report["lenses"][lens] = said
         notes.append(
-            f"{lens}: {len(todo)} part(s) read, {said['earlier']} audited before, "
+            f"{lens}: {said['read']} part(s) read, {said['earlier']} audited before, "
             f"{len(said['queued'])} queued, {len(said['refuted'])} refuted"
             + (f", {len(said['unverified'])} unverified" if said["unverified"] else "")
+            + (f", {said['deferred']} deferred to the next night" if said["deferred"] else "")
         )
+    report["deferred"] = sum(said["deferred"] for said in report["lenses"].values())
     report["cost_usd"] = round(spent, 2)
     atomic_write(adir / "audit.json", json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+    if account:
+        failures.append(
+            f"no Claude account could run the audit before its time limit ({account}); "
+            f"{report['deferred']} part(s) deferred to the next night"
+        )
+    if failures:
+        raise AuditFailure("; ".join(failures))
     scope = f"{commits} commit(s) in {len(found_units)} part(s), {len(no_code)} without code"
+    if skipped:
+        scope += f", {len(skipped)} file(s) left out by {IGNORE_FILE}"
     tools = f"{len(hits)} tool hit(s) on {len(files)} file(s)"
     return Audited(f"audit: {scope}; {'; '.join(notes)}; {tools}; ${spent:.2f}", spent)

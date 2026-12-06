@@ -4,7 +4,7 @@ hunt), in a detached worktree with the cached dependencies and no Postgres, stac
 
 It never enters the queue and writes nothing under runs/, so no `qg check`, reuse or report can
 ever read it: it gives no deploy verdict. At most SLOTS run at once machine-wide, with the lanes
-exactly as verify.yml configures them.
+exactly as verify.json configures them.
 """
 
 import fcntl
@@ -21,6 +21,7 @@ from types import FrameType
 from qg import (
     admission,
     affected,
+    checkers,
     config,
     git,
     inplace,
@@ -129,7 +130,7 @@ def static_step(box: Sandbox, cfg: Config) -> Step:
     """Runs stages.static one command at a time, stopping at the first that fails."""
     templates = cfg.command_stages.get("static", ())
     if not templates:
-        return Step("static", SKIPPED, "verify.yml has no stages.static")
+        return Step("static", SKIPPED, "verify.json has no stages.static")
     log = box.run_dir / "logs" / "static.log"
     for template in templates:
         start = log.stat().st_size if log.exists() else 0
@@ -144,7 +145,7 @@ def rules_step(box: Sandbox, cfg: Config, base: str) -> Step:
     """Runs the architecture rules ratchet of `base..sha` in the static lane's scope; with
     `rules.enforce` off its violations are shown but never fail."""
     if cfg.rules is None:
-        return Step("rules", SKIPPED, "verify.yml has no rules: section")
+        return Step("rules", SKIPPED, "verify.json has no rules: section")
     verdict = rules.check(
         box.repo,
         cfg.rules,
@@ -162,10 +163,20 @@ def rules_step(box: Sandbox, cfg: Config, base: str) -> Step:
     return Step("rules", FAILED, verdict.summary, hits)
 
 
+def checkers_step(box: Sandbox, base: str) -> Step:
+    """Lists how `base..sha` weakens a checker; it only informs."""
+    items = checkers.listed(box.repo, base, box.sha)
+    if not items:
+        return Step("checkers", PASSED, "no checker weakened")
+    return Step("checkers", INFO, f"{len(items)} weakening(s) (advisory)", tuple(map(str, items)))
+
+
 def tests_step(box: Sandbox, cfg: Config, changed: list[str]) -> Step:
     """Runs the affected tests of `changed` that need no database, with `lite.command`."""
     if cfg.lite is None:
-        return Step("tests", SKIPPED, "not configured for lite: add `lite:` to verify.yml")
+        return Step("tests", SKIPPED, "not configured for lite: add `lite:` to verify.json")
+    if cfg.affected.backend is None:
+        return changed_tests_step(box, cfg, changed)
     narrowed = view(cfg)
     assert narrowed.affected.backend is not None
     found = affected.backend(
@@ -184,10 +195,27 @@ def tests_step(box: Sandbox, cfg: Config, changed: list[str]) -> Step:
     return Step("tests", result.status, summary, lines)
 
 
+def changed_tests_step(box: Sandbox, cfg: Config, changed: list[str]) -> Step:
+    """Runs the test files of `lite.test_files` that the commit changes, with `lite.command`."""
+    assert cfg.lite is not None
+    tests = [
+        name
+        for name in affected.changed_tests(changed, cfg.lite.test_files)
+        if keeps(cfg, name) and (box.src / name).exists()
+    ]
+    if not tests:
+        return Step("tests", SKIPPED, "the commit changes no test file")
+    log = box.run_dir / "logs" / "tests.log"
+    command = affected.render(cfg.lite.command, tests, cfg.lite.each)
+    result = stages.run_commands(box, cfg, "backend", (command,), [], [], log)
+    lines = tuple(result.failures) or (_tail(log, 0) if result.status == FAILED else ())
+    return Step("tests", result.status, f"{len(tests)} test file(s): {result.summary}", lines)
+
+
 def mutants_step(box: Sandbox, cfg: Config, tests: Step) -> Step:
     """Runs the mutant hunt on the added lines, bounded to MUTANT_MINUTES; it only informs."""
     if cfg.mutants is None:
-        return Step("mutants", SKIPPED, "verify.yml has no mutants: section")
+        return Step("mutants", SKIPPED, "verify.json has no mutants: section")
     if cfg.lite is None:
         return Step("mutants", SKIPPED, "needs lite: to pick the tests each mutant runs")
     if tests.status != PASSED:
@@ -219,11 +247,12 @@ def _step(name: str, action: Callable[[], Step]) -> Step:
     return _show(replace(step, seconds=time.monotonic() - began))
 
 
-def _header(where: str, ref: str, sha: str, base: str, changed: list[str]) -> None:
-    """Prints what is checked: the commit, its base, and a dirty worktree's changes left out."""
+def _header(where: str, ref: str, sha: str, base: tuple[str, str], changed: list[str]) -> None:
+    """Prints what is checked: the commit, the range from its base and why, the changed file
+    count, and a dirty worktree's changes left out."""
     print(
-        f"qg lite {sha[:12]} ({git.branch_of(where, ref)}) against {base[:12]}, its merge-base "
-        f"with {git.base_ref(where)}: {len(changed)} changed file(s)"
+        f"qg lite {sha[:12]} ({git.branch_of(where, ref)}) checks {base[0][:12]}..{sha[:12]}, "
+        f"{base[1]}: {len(changed)} changed file(s)"
     )
     top = inplace.toplevel(where)
     if top and inplace.head(top) == sha and inplace.dirty(top):
@@ -239,13 +268,15 @@ def _check(box: Sandbox, cfg: Config, base: str, changed: list[str]) -> list[Ste
     steps = [
         _step("static", lambda: static_step(box, cfg)),
         _step("rules", lambda: rules_step(box, cfg, base)),
+        _step("checkers", lambda: checkers_step(box, base)),
     ]
     tests = _step("tests", lambda: tests_step(box, cfg, changed))
     return [*steps, tests, _step("mutants", lambda: mutants_step(box, cfg, tests))]
 
 
-def run(where: str, ref: str) -> int:
-    """Checks commit `ref` of the repository at `where`; returns 0 when green, 1 when red."""
+def run(where: str, ref: str, since: str = "") -> int:
+    """Checks commit `ref` of the repository at `where` from `since` (default: see
+    git.lite_base); returns 0 when green, 1 when red."""
     began = time.monotonic()
     signal.signal(signal.SIGTERM, _cancel)
     signal.signal(signal.SIGINT, _cancel)
@@ -254,8 +285,8 @@ def run(where: str, ref: str) -> int:
     repo = git.canonical_repo(where)
     loaded = config.load(repo, sha)
     cfg = loaded.config
-    base = rules.stage_base(repo, "", sha)
-    changed = git.change_paths(repo, "", sha)
+    base = git.lite_base(repo, sha, since)
+    changed = git.change_paths(repo, base[0], sha)
     _header(where, ref, sha, base, changed)
     print(f"config    {loaded.ref} @ {loaded.ref_sha[:12]}")
     if loaded.branch_differs:
@@ -273,12 +304,13 @@ def run(where: str, ref: str) -> int:
                     sha=sha,
                     src=src,
                     run_dir=home,
-                    venv=venv_for(src),
-                    db=cfg.postgres.db,
+                    venv=venv_for(src, cfg),
+                    db=cfg.postgres.db if cfg.postgres else None,
                     ports={},
                     limits=cfg.resources.lanes,
+                    base=base[0],
                 )
-                steps = _check(box, cfg, base, changed)
+                steps = _check(box, cfg, base[0], changed)
         finally:
             proc.stop_lanes(lite_id)
     failed = [step.name for step in steps if step.status == FAILED]

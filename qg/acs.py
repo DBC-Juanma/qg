@@ -1,4 +1,5 @@
-"""Acceptance criteria of a PRD phase: the `@<prd>-<phase>-ACnn` tags of the repo's features."""
+"""Acceptance criteria of a PRD phase: the `@<prd>-<phase>-ACnn` tags of the repo's feature
+scenarios and Playwright tests."""
 
 import re
 import unicodedata
@@ -8,6 +9,14 @@ from dataclasses import dataclass
 from qg import git
 
 FEATURES_DIR = "tests/e2e/features"
+SPEC_FILE = re.compile(r"\.(?:spec|test)\.[cm]?[jt]sx?$")
+STRING = r"""(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`)"""
+SPEC_CALL = re.compile(
+    rf"(?<![\w.$])(?:test|it|describe)(?:\.(?:describe|only|fail|slow|serial|parallel))*"
+    rf"\s*\(\s*({STRING})(?:\s*,\s*(\{{[^{{}}]*\}}))?"
+)
+TAG_OPTION = re.compile(rf"\btag\s*:\s*(\[[^\]]*\]|{STRING})")
+TITLE_TAG = re.compile(r"@[\w-]+")
 OK = "ok"
 FAILED = "failed"
 UNTESTED = "untested"
@@ -92,30 +101,71 @@ def walk(text: str) -> list[tuple[str, tuple[str, ...]]]:
     return found
 
 
-def parse(text: str, file: str, pattern: re.Pattern[str]) -> dict[str, list[Covering]]:
-    """Returns, per AC id, the scenarios of one feature file tagged with it."""
-    found: dict[str, list[Covering]] = {}
-    for name, tags in walk(text):
-        for ident in dict.fromkeys(m.upper() for m in pattern.findall(" ".join(tags))):
-            found.setdefault(ident, []).append(Covering(file, name))
+def spec_tests(text: str) -> list[tuple[str, tuple[str, ...]]]:
+    """Returns every test and describe block of one Playwright spec file as (title, tags), in
+    file order.
+
+    The tags are the `@tag` words of the title (`test("@F01-P1-AC01 the owner ...")`) followed by
+    those of the call's `tag` option (`{ tag: ["@F01-P1-AC01"] }`). A describe block is listed
+    with its own title: Playwright prints it in every failure line of the tests inside it. A
+    `test.skip` or `test.fixme` never runs and covers nothing, so it is not listed.
+    """
+    found: list[tuple[str, tuple[str, ...]]] = []
+    for match in SPEC_CALL.finditer(text):
+        title = re.sub(r"\\(.)", r"\1", match.group(1)[1:-1])
+        option = TAG_OPTION.search(match.group(2) or "")
+        tags = TITLE_TAG.findall(title) + (TITLE_TAG.findall(option.group(1)) if option else [])
+        found.append((title, tuple(dict.fromkeys(tags))))
+    return found
+
+
+def scenarios(repo: str, sha: str) -> list[tuple[str, str, tuple[str, ...]]]:
+    """Returns (file, name, tags) of every scenario the repo's end-to-end tests hold at `sha`.
+
+    These are the scenarios of the feature files under FEATURES_DIR and the tagged tests of every
+    Playwright spec file (`*.spec.ts`, `*.test.js` and the like); an untagged spec test names no
+    criterion and no owner, and is left out.
+    """
+    listed = git.out(repo, "ls-tree", "-r", sha).splitlines()
+    files = {
+        path: entry.split()[2]
+        for entry, path in (line.split("\t", 1) for line in listed)
+        if entry.split()[1] == "blob"
+        and (
+            (path.startswith(f"{FEATURES_DIR}/") and path.endswith(".feature"))
+            or SPEC_FILE.search(path)
+        )
+    }
+    texts = git.blobs(repo, list(dict.fromkeys(files.values())))
+    found: list[tuple[str, str, tuple[str, ...]]] = []
+    for path, oid in files.items():
+        text = texts[oid].decode(errors="replace")
+        if path.endswith(".feature"):
+            found += [(path, name, tags) for name, tags in walk(text)]
+        else:
+            found += [(path, name, tags) for name, tags in spec_tests(text) if tags]
     return found
 
 
 def scan(repo: str, sha: str, prd: str, phase: str) -> dict[str, list[Covering]]:
-    """Reads every feature file of the repo at `sha` and returns the covered AC ids."""
-    listed = git.out(repo, "ls-tree", "-r", "--name-only", sha, "--", FEATURES_DIR)
+    """Returns, per AC id of the phase, the scenarios of the repo at `sha` tagged with it."""
     pattern = tag_pattern(prd, phase)
     found: dict[str, list[Covering]] = {}
-    for file in (name for name in listed.splitlines() if name.endswith(".feature")):
-        text = git.out(repo, "show", f"{sha}:{file}")
-        for ident, tests in parse(text, file, pattern).items():
-            found.setdefault(ident, []).extend(tests)
+    for file, name, tags in scenarios(repo, sha):
+        for ident in dict.fromkeys(m.upper() for m in pattern.findall(" ".join(tags))):
+            found.setdefault(ident, []).append(Covering(file, name))
     return found
 
 
 def slug(text: str) -> str:
     """Returns `text` folded into words joined by `_`, the way a test function is named."""
     return re.sub(r"\W+", "_", fold(text)).strip("_")
+
+
+def fixed_part(name: str) -> str:
+    """Returns the part of a test title known before it runs: all of it, or what comes before
+    its first `${...}` when it is a template literal filled per case."""
+    return name.split("${", 1)[0]
 
 
 def spec_texts(repo: str, sha: str, specs: list[str]) -> dict[str, str]:
@@ -143,15 +193,22 @@ def _scenario_status(test: Covering, failures: list[str], specs: list[str]) -> s
 
     A failure names the scenario when its line holds the scenario's name or its test-function
     slug; it names the whole feature when it holds the feature file, or a spec that runs it
-    with no test name after `::`.
+    with no test name after `::`. A Playwright spec test is named only by its title: the spec's
+    own path is in the failure line of every test it holds.
     """
     folded = [fold(line) for line in failures]
     slugs = [slug(line) for line in failures]
-    wanted = slug(test.scenario)
-    named = any(wanted in text for text in slugs) or any(
-        fold(test.scenario) in text or fold(test.file.rsplit("/", 1)[-1]) in text for text in folded
+    known = fixed_part(test.scenario)
+    wanted = slug(known)
+    named = bool(wanted) and (
+        any(wanted in text for text in slugs) or any(fold(known) in text for text in folded)
     )
-    whole = any(spec in line and "::" not in line for line in failures for spec in specs)
+    if not test.file.endswith(".feature"):
+        return FAILED if named else OK
+    whole_file = fold(test.file.rsplit("/", 1)[-1])
+    whole = any(whole_file in text for text in folded) or any(
+        spec in line and "::" not in line for line in failures for spec in specs
+    )
     return FAILED if named or whole else OK
 
 
@@ -196,7 +253,9 @@ def criteria(
     ids = sorted({*covered, *(e.upper() for e in expected)})
     return [
         Criterion(
-            i, tuple(covered.get(i, ())), status_of(covered.get(i, []), stage_status, failures)
+            i,
+            tuple(covered.get(i, ())),
+            status_of(covered.get(i, []), stage_status, failures, selection),
         )
         for i in ids
     ]

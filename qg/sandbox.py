@@ -1,10 +1,12 @@
-"""Per-run sandbox: the worktree in place or a detached one, dependencies, ports, Postgres."""
+"""Per-run sandbox: the worktree in place or a detached one, dependencies, ports, containers."""
 
 import errno
 import fcntl
 import hashlib
+import ipaddress
 import itertools
 import os
+import re
 import shlex
 import shutil
 import socket
@@ -15,14 +17,18 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from qg import git, inplace, paths, proc, queue, stack
-from qg.config import DEFAULT_LANE_LIMITS, Config, parse, split_limit
+from qg.config import DEFAULT_LANE_LIMITS, Config, Container, parse, split_limit
 from qg.queue import Request, RunState
 from qg.util import die, fill
 
 PORT_NAMES = ("backend", "frontend", "pg", "qa_backend", "qa_frontend", "qa_pg")
 QA_PORTS = {"backend": "qa_backend", "frontend": "qa_frontend", "pg": "qa_pg"}
 SHARD_PORTS = ("backend", "frontend", "pg")
+CONTAINER_PORT = "ct_"
+SHARD_PG = re.compile(r"^shard\d+_pg$")
+SERVICE_NOFILE = "nofile=65536:65536"
 PG_READY_SECONDS = 60
+CONTAINER_READY_SECONDS = 60
 PROBE_TIMEOUT = 30
 SLOW_TIMEOUT = 600
 ENV_ALLOWED = (
@@ -66,8 +72,8 @@ class Sandbox:
     sha: str
     src: Path
     run_dir: Path
-    venv: Path
-    db: str
+    venv: Path | None
+    db: str | None
     ports: dict[str, int]
     notes: list[str] = field(default_factory=list)
     limits: dict[str, tuple[str, str]] = field(default_factory=lambda: dict(DEFAULT_LANE_LIMITS))
@@ -75,14 +81,17 @@ class Sandbox:
     shard: int = 0
     shards: int = 1
     serial: "itertools.count[int]" = field(default_factory=itertools.count)
+    base: str = ""
 
-    def wrap(self, scope: str, argv: list[str]) -> list[str]:
-        """Returns `argv` run inside its own systemd scope with the limits of `scope`.
+    def wrap(self, scope: str, argv: list[str], expendable: bool = False) -> list[str]:
+        """Returns `argv` run inside its own systemd scope with the limits of `scope`, its
+        oom_score_adj raised (proc.expendable) when `expendable`.
 
         The scopes are the run's cgroups: setup, static, tests, qa_stack and qa_agent.
         """
         cpu, memory = self.limits[scope]
-        return [*proc.scoped(self.run_id, scope, cpu, memory, next(self.serial)), *argv]
+        scope_argv = proc.scoped(self.run_id, scope, cpu, memory, next(self.serial))
+        return [*scope_argv, *(proc.expendable() if expendable else []), *argv]
 
     def for_qa(self) -> "Sandbox":
         """Returns the same checkout with the QA lane's own ports and Postgres.
@@ -91,18 +100,30 @@ class Sandbox:
         with them: the stack may drop and recreate the database `postgres.db`.
         """
         ports = {name: self.ports[key] for name, key in QA_PORTS.items()}
+        own = f"qa_{CONTAINER_PORT}"
+        ports |= {
+            name.removeprefix("qa_"): port
+            for name, port in self.ports.items()
+            if name.startswith(own)
+        }
         return replace(self, ports=ports, lane="qa")
 
     def for_shard(self, index: int, shards: int) -> "Sandbox":
         """Returns the same checkout as Playwright shard `index` of `shards`.
 
-        Shard 0 keeps the tests lane's ports and Postgres; every other shard has its own
-        backend and frontend ports, its own Postgres container and its own TMPDIR, so the
-        shards share no port, database or temp file. The tests lane's limits are split among them.
+        Shard 0 keeps the tests lane's ports and containers; every other shard has its own
+        backend and frontend ports, its own Postgres and verify.json containers and its own TMPDIR,
+        so the shards share no port, database or temp file. The tests lane's limits are split
+        among them.
         """
         ports = self.ports
         if index:
-            ports = {name: self.ports[f"shard{index}_{name}"] for name in SHARD_PORTS}
+            prefix = f"shard{index}_"
+            ports = {
+                name.removeprefix(prefix): port
+                for name, port in self.ports.items()
+                if name.startswith(prefix)
+            }
         limits = {**self.limits, "tests": split_limit(self.limits["tests"], shards)}
         return replace(
             self, ports=ports, limits=limits, lane=f"shard{index}", shard=index, shards=shards
@@ -122,10 +143,22 @@ class Sandbox:
             return f"qg-{self.run_id}-pg{self.shard}"
         return f"qg-{self.run_id}-pg"
 
+    def container_name(self, name: str) -> str:
+        """Returns the docker name of this lane's verify.json container `name`."""
+        if self.lane == "qa":
+            return f"qg-{self.run_id}-qa-{name}"
+        if self.shard:
+            return f"qg-{self.run_id}-{name}-{self.shard}"
+        return f"qg-{self.run_id}-{name}"
+
+    def container_port(self, name: str) -> int:
+        """Returns the host port of this lane's verify.json container `name`."""
+        return self.ports[f"{CONTAINER_PORT}{name}"]
+
     @property
     def values(self) -> dict[str, str]:
         """Returns the placeholder values every command may use; a sandbox without ports (`qg
-        lite`) has no port, database URL or stack placeholders."""
+        lite`) has none of the port, database URL, container or stack placeholders."""
         common = {
             "run_id": self.run_id,
             "src": str(self.src),
@@ -133,16 +166,31 @@ class Sandbox:
         }
         if not self.ports:
             return common
-        pg = self.ports["pg"]
+        own = {}
+        for key, port in self.ports.items():
+            if key.startswith(CONTAINER_PORT):
+                name = key.removeprefix(CONTAINER_PORT)
+                own[f"{name}_port"] = str(port)
+                own[f"{name}_url"] = f"http://127.0.0.1:{port}"
         return {
             **common,
             "backend_port": str(self.ports["backend"]),
             "frontend_port": str(self.ports["frontend"]),
-            "pg_port": str(pg),
-            "db": self.db,
             "shard": str(self.shard),
             "shards": str(self.shards),
             "shard_dir": str(self.shard_dir),
+            **self._database(),
+            **own,
+        }
+
+    def _database(self) -> dict[str, str]:
+        """Returns the database placeholders of this lane; none without a `postgres:` section."""
+        if self.db is None:
+            return {}
+        pg = self.ports["pg"]
+        return {
+            "pg_port": str(pg),
+            "db": self.db,
             "pg_url_async": f"postgresql+asyncpg://postgres:postgres@127.0.0.1:{pg}/{self.db}",
             "pg_url_sync": f"postgresql://postgres:postgres@127.0.0.1:{pg}/{self.db}",
         }
@@ -151,7 +199,8 @@ class Sandbox:
     def env(self) -> dict[str, str]:
         """Returns the command environment: the allowlist, the run's variables and UV_FROZEN=1."""
         env = base_env()
-        env["UV_PROJECT_ENVIRONMENT"] = str(self.venv)
+        if self.venv is not None:
+            env["UV_PROJECT_ENVIRONMENT"] = str(self.venv)
         env["UV_FROZEN"] = "1"
         env["PYTHONUNBUFFERED"] = "1"
         for name, value in self.values.items():
@@ -207,20 +256,30 @@ def port_free(port: int) -> bool:
     return True
 
 
-def port_names(shards: int) -> tuple[str, ...]:
-    """Returns the port names a run reserves: the six of its lanes and three per extra shard."""
-    extra = tuple(f"shard{i}_{name}" for i in range(1, shards) for name in SHARD_PORTS)
-    return (*PORT_NAMES, *extra)
+def container_port_keys(cfg: Config) -> tuple[str, ...]:
+    """Returns the port keys of verify.json's containers: each one's own, then its extra ports."""
+    return tuple(key for container in cfg.containers for key in container.port_keys)
+
+
+def port_names(shards: int, containers: tuple[str, ...] = ()) -> tuple[str, ...]:
+    """Returns a run's port names: six plus two per container port key, per extra shard three
+    plus one per key; `containers` are the keys of container_port_keys."""
+    own = tuple(f"{CONTAINER_PORT}{name}" for name in containers)
+    lanes = (*PORT_NAMES, *own, *(f"qa_{name}" for name in own))
+    extra = tuple(f"shard{i}_{name}" for i in range(1, shards) for name in (*SHARD_PORTS, *own))
+    return (*lanes, *extra)
 
 
 def shard_count(ports: dict[str, int]) -> int:
     """Returns how many Playwright shards a run's reserved ports serve."""
-    return 1 + sum(1 for name in ports if name.startswith("shard") and name.endswith("_pg"))
+    return 1 + sum(1 for name in ports if SHARD_PG.match(name))
 
 
-def allocate_ports(run_id: str, shards: int = 1) -> dict[str, int]:
+def allocate_ports(
+    run_id: str, shards: int = 1, containers: tuple[str, ...] = ()
+) -> dict[str, int]:
     """Reserves free ports of 21000-21999 in the run's state, away from other running runs."""
-    names = port_names(shards)
+    names = port_names(shards, containers)
     with queue.locked():
         reserved = {
             port
@@ -250,7 +309,10 @@ def _mark_created(state: RunState) -> None:
 
 
 def _python(sandbox: Sandbox, cfg: Config, log: Path, limit: int) -> None:
-    """Syncs the Python environment once per uv.lock hash, under a lock shared by every run."""
+    """Syncs the Python environment once per uv.lock hash, under a lock shared by every run;
+    nothing without `deps.python_sync`."""
+    if sandbox.venv is None or cfg.deps.python_sync is None:
+        return
     key = sandbox.venv.name
     marker = sandbox.venv / ".qg-synced"
     with _flock(paths.VENVS / f"{key}.lock"):
@@ -259,7 +321,9 @@ def _python(sandbox: Sandbox, cfg: Config, log: Path, limit: int) -> None:
             sandbox.notes.append(f"python env {key} cached")
             return
         _run(
-            sandbox.wrap("setup", proc.shell(fill(cfg.deps.python_sync, sandbox.values))),
+            sandbox.wrap(
+                "setup", proc.shell(fill(cfg.deps.python_sync, sandbox.values)), expendable=True
+            ),
             cwd=sandbox.src,
             env=sandbox.env,
             log=log,
@@ -295,7 +359,7 @@ def _node(sandbox: Sandbox, cfg: Config, package: str, log: Path, limit: int) ->
                 shutil.copy2(item, copy / item.name)
             install = fill(cfg.deps.node_install, {**sandbox.values, "pkg": str(copy)})
             _run(
-                sandbox.wrap("setup", proc.shell(install)),
+                sandbox.wrap("setup", proc.shell(install), expendable=True),
                 cwd=sandbox.src,
                 env=sandbox.env,
                 log=log,
@@ -332,33 +396,48 @@ def _read_only(tree: Path) -> None:
         die(f"making {tree} read-only failed: {done.stderr.strip()}")
 
 
-def start_postgres(sandbox: Sandbox, cfg: Config, log: Path, limit: int) -> None:
-    """Starts this lane's Postgres container on tmpfs and waits until it accepts connections.
+def postgres_argv(sandbox: Sandbox, cfg: Config) -> list[str]:
+    """Returns the `docker run` of this lane's Postgres: tmpfs, 1 GB and 2 cores (docker runs
+    outside the lane scopes), on the host network listening on 127.0.0.1 at the lane's port.
 
-    The container is capped at 1 GB and 2 cores: docker runs outside the lane scopes.
+    The host network adds no veth and never touches docker0, so starting it does not make a
+    browser of another run see its network change.
     """
+    assert cfg.postgres is not None
+    return [
+        "docker",
+        "run",
+        "-d",
+        "--name",
+        sandbox.pg_container,
+        "--network",
+        "host",
+        "--tmpfs",
+        "/var/lib/postgresql/data",
+        "--memory",
+        "1g",
+        "--cpus",
+        "2",
+        "-e",
+        "POSTGRES_PASSWORD=postgres",
+        "-e",
+        f"POSTGRES_DB={cfg.postgres.db}",
+        cfg.postgres.image,
+        "postgres",
+        "-c",
+        f"port={sandbox.ports['pg']}",
+        "-c",
+        "listen_addresses=127.0.0.1",
+    ]
+
+
+def start_postgres(sandbox: Sandbox, cfg: Config, log: Path, limit: int) -> None:
+    """Starts this lane's Postgres container and waits until it accepts connections on its port."""
+    assert cfg.postgres is not None
     name = sandbox.pg_container
+    port = sandbox.ports["pg"]
     _run(
-        [
-            "docker",
-            "run",
-            "-d",
-            "--name",
-            name,
-            "--tmpfs",
-            "/var/lib/postgresql/data",
-            "--memory",
-            "1g",
-            "--cpus",
-            "2",
-            "-e",
-            "POSTGRES_PASSWORD=postgres",
-            "-e",
-            f"POSTGRES_DB={cfg.postgres.db}",
-            "-p",
-            f"127.0.0.1:{sandbox.ports['pg']}:5432",
-            cfg.postgres.image,
-        ],
+        postgres_argv(sandbox, cfg),
         cwd=sandbox.src,
         env=sandbox.env,
         log=log,
@@ -367,12 +446,135 @@ def start_postgres(sandbox: Sandbox, cfg: Config, log: Path, limit: int) -> None
     )
     deadline = time.monotonic() + PG_READY_SECONDS
     ready = ["docker", "exec", name, "pg_isready", "-U", "postgres", "-h", "127.0.0.1"]
+    ready += ["-p", str(port)]
     while proc.run(ready, timeout=PROBE_TIMEOUT).returncode != 0:
         if time.monotonic() > deadline:
             logs = proc.run(["docker", "logs", "--tail", "40", name], timeout=PROBE_TIMEOUT)
             die(f"postgres {name} not ready after {PG_READY_SECONDS}s: {logs.stdout}{logs.stderr}")
         time.sleep(1)
-    sandbox.notes.append(f"postgres {cfg.postgres.image} ready on port {sandbox.ports['pg']}")
+    sandbox.notes.append(f"postgres {cfg.postgres.image} ready on port {port}")
+
+
+def _answers(port: int, ready: str | None) -> bool:
+    """Tells whether a container answers on host `port`: HTTP 200 at `ready`, else a TCP accept."""
+    if ready is None:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            return probe.connect_ex(("127.0.0.1", port)) == 0
+    url = f"http://127.0.0.1:{port}{ready}"
+    probe_argv = ["curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "3", url]
+    return proc.run(probe_argv, timeout=PROBE_TIMEOUT).stdout.strip() == "200"
+
+
+def _loopback(host: str) -> bool:
+    """Tells whether the host of an `ss` local address (`127.0.0.1`, `[::1]`, `*`) is loopback."""
+    if host == "*":
+        return False
+    return ipaddress.ip_address(host.strip("[]").split("%")[0]).is_loopback
+
+
+def exposed(listening: str, port: int) -> list[str]:
+    """Returns the non-loopback addresses `ss -ltnH` output `listening` shows bound on `port`."""
+    found = []
+    for line in listening.splitlines():
+        local = line.split()[3]
+        host, _, bound = local.rpartition(":")
+        if bound == str(port) and not _loopback(host):
+            found.append(local)
+    return found
+
+
+def _refuse_exposed(container: Container, name: str, ports: list[int]) -> None:
+    """Exits when a host-network container listens beyond loopback on one of its lane ports."""
+    listening = proc.run(["ss", "-ltnH"], timeout=PROBE_TIMEOUT).stdout
+    wide = [address for port in ports for address in exposed(listening, port)]
+    if wide:
+        die(
+            f"{container.name} {name} listens beyond loopback on {', '.join(wide)}; set its bind "
+            f"address to 127.0.0.1 in containers.{container.name}.env"
+        )
+
+
+def container_argv(sandbox: Sandbox, container: Container) -> list[str]:
+    """Returns the `docker run` of this lane's copy of a verify.json container on the host network:
+    each `port_env` variable holds the lane's port, each `extra_ports` variable its own port."""
+    ports = [(container.port_env, sandbox.container_port(container.name))]
+    ports += [
+        (names, sandbox.container_port(f"{container.name}_{extra}"))
+        for extra, names in container.extra_ports
+    ]
+    assigned = [(name, str(port)) for names, port in ports for name in names]
+    env = [arg for key, value in (*assigned, *container.env) for arg in ("-e", f"{key}={value}")]
+    tmpfs = ["--tmpfs", container.data] if container.data else []
+    return [
+        "docker",
+        "run",
+        "-d",
+        "--name",
+        sandbox.container_name(container.name),
+        "--network",
+        "host",
+        *tmpfs,
+        "--memory",
+        container.memory,
+        "--cpus",
+        f"{container.cpus:g}",
+        "--ulimit",
+        SERVICE_NOFILE,
+        *env,
+        container.image,
+    ]
+
+
+def start_container(sandbox: Sandbox, container: Container, log: Path, limit: int) -> None:
+    """Starts this lane's copy of a verify.json container and waits until it answers on its port."""
+    name = sandbox.container_name(container.name)
+    port = sandbox.container_port(container.name)
+    _run(
+        container_argv(sandbox, container),
+        cwd=sandbox.src,
+        env=sandbox.env,
+        log=log,
+        limit=limit,
+        what=f"docker run {container.name}",
+    )
+    deadline = time.monotonic() + CONTAINER_READY_SECONDS
+    while not _answers(port, container.ready):
+        if time.monotonic() > deadline:
+            logs = proc.run(["docker", "logs", "--tail", "40", name], timeout=PROBE_TIMEOUT)
+            die(
+                f"{container.name} {name} not ready after {CONTAINER_READY_SECONDS}s: "
+                f"{logs.stdout}{logs.stderr}"
+            )
+        time.sleep(1)
+    _refuse_exposed(container, name, [sandbox.container_port(key) for key in container.port_keys])
+    sandbox.notes.append(f"{container.name} {container.image} ready on port {port}")
+
+
+def restart_container(sandbox: Sandbox, container: Container, log: Path, limit: int) -> None:
+    """Restarts this lane's copy of a verify.json container and waits until it answers again."""
+    port = sandbox.container_port(container.name)
+    _run(
+        ["docker", "restart", sandbox.container_name(container.name)],
+        cwd=sandbox.src,
+        env=sandbox.env,
+        log=log,
+        limit=limit,
+        what=f"docker restart {container.name}",
+    )
+    deadline = time.monotonic() + CONTAINER_READY_SECONDS
+    while not _answers(port, container.ready):
+        if time.monotonic() > deadline:
+            die(f"{container.name} not ready {CONTAINER_READY_SECONDS}s after its restart")
+        time.sleep(1)
+
+
+def start_lane(sandbox: Sandbox, cfg: Config, log: Path, limit: int) -> None:
+    """Starts this lane's Postgres, when verify.json has one, and its containers, each ready
+    before it returns."""
+    if cfg.postgres is not None:
+        start_postgres(sandbox, cfg, log, limit)
+    for container in cfg.containers:
+        start_container(sandbox, container, log, limit)
 
 
 def _worktree(request: Request, cfg: Config, log: Path, limit: int) -> Path:
@@ -412,16 +614,36 @@ def _worktree(request: Request, cfg: Config, log: Path, limit: int) -> Path:
     return src
 
 
-def venv_for(src: Path) -> Path:
-    """Returns the cached Python environment of the checkout `src`, keyed by its uv.lock."""
+def venv_for(src: Path, cfg: Config) -> Path | None:
+    """Returns the cached Python environment of the checkout `src`, keyed by its uv.lock; None
+    without `deps.python_sync`."""
+    if cfg.deps.python_sync is None:
+        return None
     return paths.VENVS / _digest(src / "uv.lock", "uv.lock")
 
 
+def _setup(sandbox: Sandbox, cfg: Config, log: Path, limit: int) -> None:
+    """Runs the `deps.setup` commands in the checkout, in order."""
+    for index, template in enumerate(cfg.deps.setup):
+        _run(
+            sandbox.wrap("setup", proc.shell(fill(template, sandbox.values)), expendable=True),
+            cwd=sandbox.src,
+            env=sandbox.env,
+            log=log,
+            limit=limit,
+            what=f"deps.setup[{index}]",
+        )
+    if cfg.deps.setup:
+        sandbox.notes.append(f"{len(cfg.deps.setup)} setup command(s) ran")
+
+
 def install_deps(sandbox: Sandbox, cfg: Config, log: Path, limit: int) -> None:
-    """Links the cached Python and node dependencies into the sandbox, building a missing one."""
+    """Links the cached Python and node dependencies into the sandbox, building a missing one,
+    then runs the `deps.setup` commands."""
     _python(sandbox, cfg, log, limit)
     for package in cfg.deps.node_packages:
         _node(sandbox, cfg, package, log, limit)
+    _setup(sandbox, cfg, log, limit)
 
 
 def create(request: Request, cfg: Config) -> Sandbox:
@@ -437,16 +659,20 @@ def create(request: Request, cfg: Config) -> Sandbox:
         sha=request.sha,
         src=src,
         run_dir=paths.run_dir(run_id),
-        venv=venv_for(src),
-        db=cfg.postgres.db,
-        ports=allocate_ports(run_id, cfg.playwright.shards if cfg.playwright else 1),
+        venv=venv_for(src, cfg),
+        db=cfg.postgres.db if cfg.postgres else None,
+        ports=allocate_ports(
+            run_id,
+            cfg.playwright.shards if cfg.playwright else 1,
+            container_port_keys(cfg),
+        ),
         limits=cfg.resources.lanes,
     )
     install_deps(sandbox, cfg, log, limit)
-    start_postgres(sandbox, cfg, log, limit)
+    start_lane(sandbox, cfg, log, limit)
     shards = shard_count(sandbox.ports)
     for index in range(1, shards):
-        start_postgres(sandbox.for_shard(index, shards), cfg, log, limit)
+        start_lane(sandbox.for_shard(index, shards), cfg, log, limit)
     return sandbox
 
 
@@ -461,14 +687,15 @@ def rebuild(run_id: str) -> tuple[Sandbox, Config] | None:
     cfg = parse(request.config, f"request of run {run_id}")
     lock = src / "uv.lock"
     key = hashlib.sha256(lock.read_bytes()).hexdigest()[:16] if lock.exists() else "missing"
+    venv = None if cfg.deps.python_sync is None else paths.VENVS / key
     box = Sandbox(
         run_id=run_id,
         repo=request.repo,
         sha=request.sha,
         src=src,
         run_dir=paths.run_dir(run_id),
-        venv=paths.VENVS / key,
-        db=cfg.postgres.db,
+        venv=venv,
+        db=cfg.postgres.db if cfg.postgres else None,
         ports=state.ports,
         limits=cfg.resources.lanes,
     )
@@ -476,7 +703,7 @@ def rebuild(run_id: str) -> tuple[Sandbox, Config] | None:
 
 
 def run_teardown_commands(run_id: str) -> None:
-    """Runs verify.yml's teardown commands once per lane while Postgres is up; never fatal.
+    """Runs verify.json's teardown commands once per lane while its containers are up; never fatal.
 
     The tests lane, the QA lane and each extra Playwright shard have their own ports and
     database, so each gets its own run of the commands (for example to drop that lane's
@@ -490,7 +717,7 @@ def run_teardown_commands(run_id: str) -> None:
     shards = shard_count(box.ports)
     both = [box, box.for_qa()] if "qa_pg" in box.ports else [box]
     both += [box.for_shard(index, shards) for index in range(1, shards)]
-    lanes = [lane for lane in both if _container_alive(lane)]
+    lanes = [lane for lane in both if _lane_alive(lane, cfg)]
     for lane in lanes:
         for template in cfg.teardown:
             command = fill(template, lane.values)
@@ -507,11 +734,17 @@ def run_teardown_commands(run_id: str) -> None:
                 handle.write(f"[exit {result.code}{', timed out' if result.timed_out else ''}]\n")
 
 
-def _container_alive(lane: Sandbox) -> bool:
-    """Tells whether this lane's Postgres container still exists, running or not."""
-    named = proc.run(
-        ["docker", "ps", "-aq", "--filter", f"name=^{lane.pg_container}$"], timeout=PROBE_TIMEOUT
-    )
+def _lane_alive(lane: Sandbox, cfg: Config) -> bool:
+    """Tells whether this lane's first container (its Postgres, else its first verify.json
+    container) still exists, running or not; a configuration without containers has only the
+    tests lane, which is alive."""
+    if cfg.postgres is not None:
+        name = lane.pg_container
+    elif cfg.containers:
+        name = lane.container_name(cfg.containers[0].name)
+    else:
+        return lane.lane == "tests"
+    named = proc.run(["docker", "ps", "-aq", "--filter", f"name=^{name}$"], timeout=PROBE_TIMEOUT)
     return bool(named.stdout.split())
 
 
@@ -560,8 +793,18 @@ def release_services(run_id: str) -> None:
     proc.run(["systemctl", "--user", "stop", services_unit(run_id)])
 
 
+def _remove_worktree(repo: str, worktree: Path) -> None:
+    """Removes the git worktree at `worktree` from `repo`: its directory and its admin entry."""
+    proc.run(
+        ["git", "-C", repo, "worktree", "remove", "--force", str(worktree)], timeout=SLOW_TIMEOUT
+    )
+    if worktree.exists():
+        shutil.rmtree(worktree, ignore_errors=True)
+    git.remove_worktree_entry(repo, str(worktree))
+
+
 def teardown(run_id: str, repo: str) -> bool:
-    """Stops stacks, runs teardown commands, removes containers and the run's own worktree.
+    """Stops stacks, runs teardown commands, removes containers and the run's own worktrees.
 
     A worktree worked on in place is never removed: only what the run added to it is.
     """
@@ -569,13 +812,12 @@ def teardown(run_id: str, repo: str) -> bool:
     run_teardown_commands(run_id)
     release_services(run_id)
     src = paths.src_dir(run_id)
+    mutants = paths.mutants_src(run_id)
     found = containers(run_id)
     if found:
         proc.run(["docker", "rm", "-f", *found], timeout=SLOW_TIMEOUT)
+    _remove_worktree(repo, mutants)
     if inplace.load(run_id) is not None:
-        return inplace.cleanup(run_id) and not containers(run_id)
-    proc.run(["git", "-C", repo, "worktree", "remove", "--force", str(src)], timeout=SLOW_TIMEOUT)
-    if src.exists():
-        shutil.rmtree(src, ignore_errors=True)
-    git.remove_worktree_entry(repo, str(src))
-    return not src.exists() and not containers(run_id)
+        return inplace.cleanup(run_id) and not mutants.exists() and not containers(run_id)
+    _remove_worktree(repo, src)
+    return not src.exists() and not mutants.exists() and not containers(run_id)

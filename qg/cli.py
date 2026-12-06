@@ -1,6 +1,7 @@
 """Command line of qg."""
 
 import argparse
+import itertools
 import json
 import os
 import shlex
@@ -8,25 +9,28 @@ import shutil
 import sys
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
 from qg import (
     admission,
     audit,
+    audit_memory,
     backlog,
     config,
     cycle_page,
     cycles,
     deployed,
+    escapes,
     estimate,
     executor,
     git,
     init,
     inplace,
     lite,
-    notify,
     paths,
+    pending,
     phase_scope,
     plan,
     proc,
@@ -42,6 +46,7 @@ from qg import (
     shadow_report,
     shim,
     simplify,
+    spec,
     stages,
     topics,
     verifier,
@@ -53,14 +58,7 @@ from qg.util import ago, atomic_write, die, elapsed, fill, human, now_iso
 
 POLL_SECONDS = 5
 MIN_FREE_PORTS = 30
-EXAMPLE_PORTS = {
-    "backend": 21001,
-    "frontend": 21002,
-    "pg": 21003,
-    "qa_backend": 21004,
-    "qa_frontend": 21005,
-    "qa_pg": 21006,
-}
+EXAMPLE_PORT = 21001
 CANCEL_WAIT_SECONDS = 120
 
 
@@ -130,9 +128,14 @@ def _example_sandbox(repo: str, sha: str, cfg: config.Config) -> sandbox.Sandbox
         sha=sha,
         src=paths.src_dir(example),
         run_dir=paths.run_dir(example),
-        venv=paths.VENVS / "<uv.lock hash>",
-        db=cfg.postgres.db,
-        ports=EXAMPLE_PORTS,
+        venv=paths.VENVS / "<uv.lock hash>" if cfg.deps.python_sync else None,
+        db=cfg.postgres.db if cfg.postgres else None,
+        ports=dict(
+            zip(
+                sandbox.port_names(1, sandbox.container_port_keys(cfg)),
+                itertools.count(EXAMPLE_PORT),
+            )
+        ),
     )
 
 
@@ -207,6 +210,11 @@ def _print_stage_plan(
         _print_simplify_plan(box, cfg)
         return
     print(f"\n{name} (timeout {cfg.timeouts[name]} min)")
+    if name == "battery" and cfg.battery is not None:
+        touched = stages.battery_paths(cfg.battery, changed)
+        print(f"  agent paths changed ({len(touched)}): {' '.join(touched) or 'none, skipped'}")
+        print(f"  1. {fill(cfg.battery.run, box.values)}")
+        return
     specs = ""
     if name == "playwright":
         selection = stages.select_specs(
@@ -284,14 +292,20 @@ def _print_plan(
         print(f"  {{{name}}} = {value}")
     print("\nsetup")
     print(f"  git worktree add --detach {box.src} {sha}")
-    print(f"  python  {fill(cfg.deps.python_sync, box.values)}")
+    if cfg.deps.python_sync is not None:
+        print(f"  python  {fill(cfg.deps.python_sync, box.values)}")
     for package in cfg.deps.node_packages:
         copy = f"<temporary copy of {package}>"
         print(f"  node    {package}: {fill(cfg.deps.node_install, {**box.values, 'pkg': copy})}")
-    print(
-        f"  docker run -d --name qg-<run-id>-pg --tmpfs /var/lib/postgresql/data "
-        f"{cfg.postgres.image}  (the QA lane starts its own, qg-<run-id>-qapg, while tests run)"
-    )
+    for command in cfg.deps.setup:
+        print(f"  setup   {fill(command, box.values)}")
+    qa = box.for_qa()
+    if cfg.postgres is not None:
+        print(f"  {shlex.join(sandbox.postgres_argv(box, cfg))}")
+        print(f"    (the QA lane starts its own, {qa.pg_container}, while tests run)")
+    for container in cfg.containers:
+        print(f"  {shlex.join(sandbox.container_argv(box, container))}")
+        print(f"    (the QA lane starts its own, {qa.container_name(container.name)})")
     for name in stage_set:
         _print_stage_plan(name, box, cfg, repo, sha, changed, nightly)
     if cfg.teardown:
@@ -322,7 +336,10 @@ def _resolve_base(repo: str, env: str, base_arg: str | None, sha: str) -> tuple[
             die(f"--base {base[:12]} is newer than the last deploy to {env} ({last[:12]})")
         return base, "--base"
     if known:
-        return git.resolve_commit(repo, known["sha"]), f"the last deploy to {env} ({known['at']})"
+        last = git.resolve_commit(repo, known["sha"])
+        if not git.is_ancestor(repo, last, sha):
+            return git.merge_base(repo, last, sha), f"the merge base of the last deploy to {env} ({known['at']})"
+        return last, f"the last deploy to {env} ({known['at']})"
     return "", ""
 
 
@@ -574,8 +591,21 @@ def _stress(text: str) -> int:
     return int(text)
 
 
-def cmd_release(args: argparse.Namespace) -> int:
-    """Queues a release: one run for the shared stages and one QA run per phase."""
+def _phase_titles(repo: str, phases: list[tuple[str, str]]) -> dict[tuple[str, str], str]:
+    """Returns the feature title of each phase; exits when the cycle of a phase was closed."""
+    titles = {}
+    for prd, phase in phases:
+        ident = cycles.identify_phase(repo, prd, phase)
+        known = cycles.load(ident) if cycles.exists(ident) else None
+        if known is not None and known.closed_at is not None:
+            die(f"cycle {ident} ({prd} {phase}) was closed by a deploy; a release cannot reopen it")
+        titles[(prd, phase)] = known.feature if known else f"{prd} {phase}"
+    return titles
+
+
+def cmd_release(args: argparse.Namespace, out: list[str] | None = None) -> int:
+    """Queues a release: one run for the shared stages and one QA run per phase; the release
+    run's id is appended to `out` when given."""
     if not args.phases or not args.plan_dir:
         die("--release needs --phases F01:P1,F02:P1,... and --plan-dir <directory of plans>")
     try:
@@ -590,13 +620,7 @@ def cmd_release(args: argparse.Namespace) -> int:
     repo = git.canonical_repo(args.repo)
     for path in plans.values():
         _refuse_unwalkable(_plan_text(repo, sha, path), f"plan {path}", args.allow_manual)
-    titles = {}
-    for prd, phase in phases:
-        ident = cycles.identify_phase(repo, prd, phase)
-        known = cycles.load(ident) if cycles.exists(ident) else None
-        if known is not None and known.closed_at is not None:
-            die(f"cycle {ident} ({prd} {phase}) was closed by a deploy; a release cannot reopen it")
-        titles[(prd, phase)] = known.feature if known else f"{prd} {phase}"
+    titles = _phase_titles(repo, phases)
     names = [f"{prd}:{phase}" for prd, phase in phases]
     common = dict(
         repo=repo,
@@ -648,13 +672,48 @@ def cmd_release(args: argparse.Namespace) -> int:
             )
             if len(kids) == before:
                 die(f"phase {prd}·{phase} was not queued")
-    except SystemExit:
+    except BaseException:
         print(f"a phase could not be queued: cancelling release {queued[0]}", file=sys.stderr)
         for run_id in [*kids, queued[0]]:
             _cancel(run_id)
         raise
     print(f"release run {queued[0]}: follow it with: qg wait {queued[0]}")
+    if out is not None:
+        out.append(queued[0])
     return 0
+
+
+def _start_pending_releases() -> None:
+    """Starts, for each repo and branch whose release requests wait while nothing of the repo is
+    in flight, one release for all of them on the tip of its protected branch at this moment,
+    through `cmd_release`. A release that cannot be queued fails its tickets with the reason."""
+    with queue.locked():
+        for batch in pending.batches():
+            if _in_flight(batch.repo) is not None:
+                continue
+            args = argparse.Namespace(
+                repo=batch.repo,
+                ref=batch.ref,
+                phases=",".join(batch.phases),
+                plan_dir=str(pending.materialise(batch)),
+                env=batch.env,
+                base=batch.base,
+                allow_manual=batch.allow_manual,
+                force=batch.force,
+                stress=batch.stress,
+                feature=batch.feature,
+                dry_run=False,
+            )
+            started: list[str] = []
+            try:
+                cmd_release(args, started)
+            except SystemExit as exc:
+                pending.fail(batch, str(exc.code))
+                continue
+            except Exception as exc:
+                pending.fail(batch, repr(exc))
+                continue
+            pending.claim(batch, started[0])
 
 
 QA_ONLY_AT_CLOSE = (
@@ -663,11 +722,130 @@ QA_ONLY_AT_CLOSE = (
 )
 
 
+def _batch_only(repo: str, ref: str) -> bool:
+    """Tells whether the protected verify.json of `repo` sets `verify.batch_only`."""
+    return config.load(repo, git.resolve_commit(repo, ref)).config.batch_only
+
+
+def _in_flight(repo: str) -> RunState | None:
+    """Returns the oldest verify, phase or release run of `repo` still queued or running."""
+    return next(
+        (
+            run
+            for run in queue.list_runs()
+            if run.repo == repo and run.mode != "nightly" and run.status not in queue.FINISHED
+        ),
+        None,
+    )
+
+
+def _guard_batch(repo: str, ref: str, dry_run: bool, release_request: bool) -> bool:
+    """Refuses, when the protected verify.json sets `verify.batch_only`, a `ref` that is not the
+    tip of the protected branch, and (unless `dry_run`) a new run while a verify run of `repo` is
+    queued or running. A release request in that case is not refused: returns True when it must
+    wait (a run is in flight or release requests already wait), False when it may start now."""
+    sha = git.resolve_commit(repo, ref)
+    loaded = config.load(repo, sha)
+    if not loaded.config.batch_only:
+        return False
+    repo = git.canonical_repo(repo)
+    branch = loaded.ref.removeprefix("refs/heads/").removeprefix("refs/remotes/")
+    if sha != loaded.ref_sha:
+        die(
+            f"{repo} verifies only joint batches on {branch}: {ref} ({sha[:12]}) is not its tip "
+            f"({loaded.ref_sha[:12]}). Run `qg lite` on the branch and merge it into {branch}; "
+            f"the batch is verified from {branch}'s tip"
+        )
+    if dry_run:
+        return False
+    run = _in_flight(repo)
+    if run is not None and not release_request:
+        die(
+            f"{repo} verifies one batch at a time: run {run.id} ({run.branch}, "
+            f'"{run.feature}") is {run.status}. The next batch goes once it ends: '
+            f"qg wait {run.id}"
+        )
+    return run is not None or bool(pending.waiting(repo))
+
+
+def _queue_release(args: argparse.Namespace) -> int:
+    """Stores a release request of a batch-only repository as a ticket that waits for the runs in
+    flight; the runner then starts one release for every waiting request (see
+    `_start_pending_releases`). Prints the ticket, what it waits behind and the pending phases."""
+    if not args.phases or not args.plan_dir:
+        die("--release needs --phases F01:P1,F02:P1,... and --plan-dir <directory of plans>")
+    try:
+        phases = [release.split_phase(text) for text in args.phases.split(",")]
+    except ValueError as exc:
+        die(str(exc))
+    if len(set(phases)) != len(phases):
+        die("--phases names a phase twice")
+    plans = _phase_plans(args.plan_dir, phases)
+    repo = git.canonical_repo(args.repo)
+    sha = git.resolve_commit(repo, args.ref)
+    loaded = config.load(repo, sha)
+    branch = loaded.ref.removeprefix("refs/heads/").removeprefix("refs/remotes/")
+    _phase_titles(repo, phases)
+    texts = {}
+    for (prd, phase), path in plans.items():
+        text = _plan_text(repo, sha, path)
+        _refuse_unwalkable(text, f"plan {path}", args.allow_manual)
+        texts[f"{prd}:{phase}"] = text
+    with queue.locked():
+        waiting = pending.waiting(repo)
+        if any(t.env != args.env for t in waiting if t.branch == branch):
+            die(
+                f"a release for another env is already waiting on {branch}: use env {waiting[0].env}"
+            )
+        ticket = pending.Ticket(
+            id=pending.new_ticket_id(),
+            repo=repo,
+            branch=branch,
+            ref=loaded.ref,
+            requester=args.label or os.getcwd(),
+            phases=list(texts),
+            plans=texts,
+            env=args.env,
+            base=args.base,
+            allow_manual=args.allow_manual,
+            force=args.force,
+            stress=args.stress,
+            feature=args.feature,
+            created=now_iso(),
+        )
+        pending.add(ticket)
+        batch = pending.batch_of(repo, branch)
+        behind = _in_flight(repo)
+    print(f"queued release request {ticket.id}")
+    if behind is not None:
+        print(
+            f'  waits behind  run {behind.id} ({behind.branch}, "{behind.feature}"): {behind.status}'
+        )
+    else:
+        print("  waits behind  the release already pending; it starts when the runner ticks")
+    print(f"  your phases   {', '.join(ticket.phases)}")
+    print("  pending phases (all requesters), taken together by the next release on the tip:")
+    for phase, who in pending.requesters(batch).items():
+        print(f"    {phase}  {'; '.join(who)}")
+    print(f"follow it with: qg wait {ticket.id}")
+    return 0
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
     """Queues a verification of one commit; its QA stage only with --prd and --phase (a phase
-    close), never in a run between closes."""
+    close), never in a run between closes. A batch-only repository takes the queue lock around
+    the guard and the enqueue, so two requests never both start or both miss."""
+    if _batch_only(args.repo, args.ref):
+        with queue.locked():
+            return _verify(args)
+    return _verify(args)
+
+
+def _verify(args: argparse.Namespace) -> int:
+    """Guards and queues one `qg verify`; see `cmd_verify`."""
+    must_wait = _guard_batch(args.repo, args.ref, args.dry_run, args.release)
     if args.release:
-        return cmd_release(args)
+        return _queue_release(args) if must_wait else cmd_release(args)
     if not args.feature:
         die("--feature is required")
     sha = git.resolve_commit(args.repo, args.ref)
@@ -703,13 +881,14 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
 
 def cmd_init(args: argparse.Namespace) -> int:
-    """Proposes verify.yml for a repository from its protected ref; writes it with --write."""
-    return init.run(args.repo, args.profile, args.write, not args.no_baseline)
+    """Proposes verify.json for a repository from its protected ref; writes it, the agent notes
+    and the skill unless --dry-run."""
+    return init.run(args.repo, args.profile, not args.dry_run, not args.no_baseline)
 
 
 def cmd_lite(args: argparse.Namespace) -> int:
     """Checks a commit in the foreground with the deterministic stages; 0 green, 1 red."""
-    return lite.run(args.repo, args.ref)
+    return lite.run(args.repo, args.ref, args.since)
 
 
 GC_DAYS = 7
@@ -801,6 +980,9 @@ def cmd_resume(args: argparse.Namespace) -> int:
     asked = queue.load_request(old.id)
     held = paths.plan_file(old.id)
     keep = held.read_text() if asked.base and not asked.explicit_plan and held.is_file() else None
+    base = asked.base
+    if base and not git.is_ancestor(old.repo, base, asked.sha):
+        base = git.merge_base(old.repo, base, asked.sha)
     return _submit(
         repo=old.repo,
         sha=asked.sha,
@@ -812,7 +994,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
         force=True,
         dry_run=False,
         retest_of=old.id,
-        base_arg=asked.base or None,
+        base_arg=base or None,
         reuse=True,
         plan_override=keep,
         simplify_stage="simplify" in asked.stage_set,
@@ -860,11 +1042,50 @@ def _retried_as(state: RunState) -> str | None:
     return next((run.id for run in queue.list_runs() if run.retest_of == state.id), None)
 
 
+def _ticket_run(text: str) -> str:
+    """Returns the release run that carries ticket `text`; exits when it has not started."""
+    ticket = pending.resolve(text)
+    if not ticket.run:
+        die(f"ticket {ticket.id} is {ticket.status}{f': {ticket.error}' if ticket.error else ''}")
+    return queue.resolve(ticket.run)
+
+
+def _wait_ticket(text: str, deadline: float | None, timeout: int | None) -> str | int:
+    """Blocks until release request `text` starts as a run and returns the run's id; returns the
+    exit code of `qg wait` when it was withdrawn or failed (2), timed out (3) or qg is paused (4)."""
+    ticket_id = pending.resolve(text).id
+    announced = False
+    while True:
+        ticket = pending.resolve(ticket_id)
+        if ticket.run:
+            print(f"{_stamp()} ticket {ticket_id}: carried by release run {ticket.run}", flush=True)
+            return queue.resolve(ticket.run)
+        if ticket.status in ("cancelled", "failed"):
+            print(f"{_stamp()} ticket {ticket_id} {ticket.status}: {ticket.error}", flush=True)
+            return 2
+        if not announced:
+            announced = True
+            print(f"{_stamp()} ticket {ticket_id}: waiting for its release to start", flush=True)
+        if not paths.is_enabled():
+            print(f"{_stamp()} qg is paused: the operator has not activated qg (qg enable)")
+            return 4
+        if deadline is not None and time.monotonic() >= deadline:
+            print(f"{_stamp()} timeout after {timeout}s; ticket {ticket_id} is still waiting")
+            return 3
+        time.sleep(POLL_SECONDS)
+
+
 def cmd_wait(args: argparse.Namespace) -> int:
-    """Polls a run, following its automatic retry; exit 0 READY, 1 NOT READY, 2 aborted,
-    3 timeout, 4 paused."""
-    run_id = queue.resolve(args.run)
+    """Polls a run, or the release that carries a ticket, following its automatic retry; exit
+    0 READY, 1 NOT READY, 2 aborted, 3 timeout, 4 paused."""
     deadline = time.monotonic() + args.timeout if args.timeout else None
+    if pending.is_ticket(args.run):
+        found = _wait_ticket(args.run, deadline, args.timeout)
+        if isinstance(found, int):
+            return found
+        run_id = found
+    else:
+        run_id = queue.resolve(args.run)
     seen: dict[str, str] = {}
     last = ""
     while True:
@@ -944,6 +1165,20 @@ def _print_needs(runs: list[RunState]) -> None:
             print(f"  {Path(repo).name:<12} {lane:<9} needs {admission.describe(need)}")
 
 
+def _print_pending_releases() -> None:
+    """Prints the release requests waiting for a run in flight: phases with their requesters."""
+    batches = pending.batches()
+    print(f"\npending releases ({len(batches)})")
+    for batch in batches:
+        behind = _in_flight(batch.repo)
+        where = f"waits behind run {behind.id}" if behind else "starts at the next runner tick"
+        print(f"  {Path(batch.repo).name}/{batch.branch}  env {batch.env}  {where}")
+        for ticket in batch.tickets:
+            print(f"     {ticket.id}  {ticket.requester}  {', '.join(ticket.phases)}")
+        for phase, who in pending.requesters(batch).items():
+            print(f"     {phase}  asked by {'; '.join(who)}")
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     """Prints whether qg is enabled, what runs, what waits and the last run of every branch."""
     with queue.snapshot():
@@ -983,6 +1218,7 @@ def _status(args: argparse.Namespace) -> int:
             print(f"     {queue.hold_text(hold)}")
         for reason in run.waiting.values():
             print(f"     {reason}")
+    _print_pending_releases()
     known = deployed.load()
     print("\nlast deployed")
     if known:
@@ -1006,8 +1242,8 @@ def _status(args: argparse.Namespace) -> int:
 
 
 def cmd_report(args: argparse.Namespace) -> int:
-    """Prints the markdown report of a run."""
-    run_id = queue.resolve(args.run)
+    """Prints the markdown report of a run, or of the release run that carries a ticket."""
+    run_id = _ticket_run(args.run) if pending.is_ticket(args.run) else queue.resolve(args.run)
     path = paths.report_md(run_id)
     if not path.exists():
         die(f"run {run_id} has no report yet: it is {queue.load(run_id).status}")
@@ -1046,35 +1282,120 @@ def _print_warnings(run: RunState) -> None:
         print(f"  warning: {warning}")
 
 
+UNSEEN_SHOWN = 20
+
+
+@dataclass(frozen=True)
+class CleanMerge:
+    """A merge commit that is git's clean automatic merge of a parent a run verified
+    (`verified`, its run `run`) with the branch it was merged into (`base`)."""
+
+    run: RunState
+    verified: str
+    base: str
+
+
+def clean_merge(
+    repo: str, sha: str, env: str, policy: config.Policy
+) -> tuple[CleanMerge | None, str]:
+    """Returns the verified parent of merge commit `sha` and its run: a parent whose tree has a
+    run satisfying `policy`, which the last `env` deploy does not already hold (unless that deploy
+    is `sha` itself, checked again), when the tree of `sha` is git's clean automatic merge of both
+    parents. Else None and why, empty for a commit that is not a merge of exactly two parents."""
+    parents = git.parents_of(repo, sha)
+    if len(parents) != 2:
+        return None, ""
+    last = deployed.get(repo, env)
+    held = last["sha"] if last is not None and last["sha"] != sha else None
+    for verified in parents:
+        if held is not None and git.is_ancestor(repo, verified, held):
+            continue
+        run, reasons = report.best_run(repo, git.tree_of(repo, verified), policy)
+        if run is not None and not reasons:
+            break
+    else:
+        return None, (
+            f"neither parent of merge {sha[:12]} has a run satisfying the {env} policy "
+            f"(a parent the last {env} deploy already holds does not count)"
+        )
+    base = parents[1] if verified == parents[0] else parents[0]
+    if git.merged_tree(repo, base, verified) != git.tree_of(repo, sha):
+        return None, (
+            f"merge {sha[:12]} is not git's clean automatic merge of the verified parent "
+            f"{verified[:12]} (run {run.id}) with {base[:12]}: a merge resolved or edited by "
+            "hand needs its own run"
+        )
+    return CleanMerge(run, verified, base), ""
+
+
+def _passed(
+    args: argparse.Namespace,
+    repo: str,
+    sha: str,
+    tree: str,
+    run: RunState,
+    unseen: list[str] | None = None,
+) -> int:
+    """Prints the run's warnings and report and, unless --dry-run, records the deploy of `sha`
+    (with `unseen` as warnings, see `escapes.verified`) and closes the run's cycles; returns 0."""
+    _print_warnings(run)
+    print(f"report: {paths.report_md(run.id)}")
+    if args.dry_run:
+        print("dry run: no deploy recorded")
+        return 0
+    escapes.record_deploy(escapes.verified(repo, args.env, sha, tree, run, unseen or ()))
+    print(f"recorded {sha[:12]} as the last {args.env} deploy of {repo}")
+    closing = [run, *release.children(run.id)] if run.mode == "release" else [run]
+    for closed in closing:
+        if cycles.exists(closed.cycle):
+            cycles.close(closed.cycle, closed.id, sha, args.env)
+            print(f"closed cycle {closed.cycle}")
+    return 0
+
+
 def cmd_check(args: argparse.Namespace) -> int:
-    """Exits 0 only if the commit's tree is verified for the env; --unverified logs an override."""
+    """Exits 0 only if the commit's tree, or a parent it is the clean merge of, is verified for
+    the env; --unverified logs an override."""
     sha = git.resolve_commit(args.repo, args.sha)
     repo = git.canonical_repo(args.repo)
     tree = git.tree_of(repo, sha)
     if args.unverified:
         _log_override(args, repo, sha, tree)
+        escapes.record_deploy(
+            escapes.Deploy(repo, args.env, sha, tree, now_iso(), escapes.UNVERIFIED)
+        )
         return 0
     cfg = config.load(repo, sha).config
-    run, reasons = report.best_run(repo, tree, cfg.policy(args.env))
+    policy = cfg.policy(args.env)
+    run, reasons = report.best_run(repo, tree, policy)
     if run is not None and not reasons:
         print(f"OK: run {run.id} satisfies the {args.env} policy for tree {tree[:12]}")
-        _print_warnings(run)
-        print(f"report: {paths.report_md(run.id)}")
-        if args.dry_run:
-            print("dry run: no deploy recorded")
-            return 0
-        deployed.record(repo, args.env, sha, tree)
-        print(f"recorded {sha[:12]} as the last {args.env} deploy of {repo}")
-        closing = [run, *release.children(run.id)] if run.mode == "release" else [run]
-        for closed in closing:
-            if cycles.exists(closed.cycle):
-                cycles.close(closed.cycle, closed.id, sha, args.env)
-                print(f"closed cycle {closed.cycle}")
-        return 0
+        return _passed(args, repo, sha, tree, run)
+    merge, why = clean_merge(repo, sha, args.env, policy) if run is None else (None, "")
+    if merge is not None:
+        print(
+            f"OK: run {merge.run.id} satisfies the {args.env} policy for tree "
+            f"{merge.run.tree[:12]} of the verified parent {merge.verified[:12]}; "
+            f"{sha[:12]} is its clean merge with the base {merge.base[:12]}"
+        )
+        unseen = git.out(
+            repo, "log", "--oneline", "--no-decorate", f"{merge.verified}..{merge.base}"
+        ).splitlines()
+        print(f"commits run {merge.run.id} never saw ({len(unseen)}):")
+        for line in unseen[:UNSEEN_SHOWN]:
+            print(f"  {line}")
+        if len(unseen) > UNSEEN_SHOWN:
+            print(f"  ... and {len(unseen) - UNSEEN_SHOWN} more")
+        note = (
+            f"clean merge of {merge.verified[:12]} with {merge.base[:12]}: "
+            f"{len(unseen)} commit(s) run {merge.run.id} never saw"
+        )
+        unverified = [note, *(f"not seen by run {merge.run.id}: {line}" for line in unseen)]
+        return _passed(args, repo, sha, tree, merge.run, unverified)
     print(f"NOT VERIFIED for {args.env}: tree {tree[:12]} ({sha[:12]})")
     if run is not None:
         print(f"newest run: {run.id} ({run.status})")
-    for reason in reasons:
+    for reason in [*reasons, *([why] if why else [])]:
         print(f"  - {reason}")
     if run is not None:
         _print_warnings(run)
@@ -1098,9 +1419,66 @@ def cmd_deployed(args: argparse.Namespace) -> int:
     """Sets by hand the last-deployed record of a repo and env: the base of the next plan."""
     sha = git.resolve_commit(args.repo, args.sha)
     repo = git.canonical_repo(args.repo)
-    deployed.record(repo, args.env, sha, git.tree_of(repo, sha))
+    tree = git.tree_of(repo, sha)
+    escapes.record_deploy(escapes.Deploy(repo, args.env, sha, tree, now_iso(), escapes.BY_HAND))
     print(f"recorded {sha} as the last {args.env} deploy of {repo}")
     return 0
+
+
+def cmd_escape(args: argparse.Namespace) -> int:
+    """Records a defect found after a deploy: the commit that brought it and the one that fixed
+    it."""
+    escape = escapes.record_escape(args.repo, args.brought, args.fixed, args.cause, args.what)
+    print(
+        f"recorded the escape of {Path(escape.repo).name}: brought by {escape.brought[:12]}, "
+        f"fixed by {escape.fixed[:12]} ({escape.cause})"
+    )
+    return 0
+
+
+def cmd_escapes(args: argparse.Namespace) -> int:
+    """Prints the deploys of the window per repo and env, and the share that needed a fix."""
+    print(escapes.summary(args.days))
+    return 0
+
+
+def cmd_spec(args: argparse.Namespace) -> int:
+    """Runs the spec review of a phase run, or of `--base..--sha` against `--plan`; prints it."""
+    if args.sha:
+        repo = git.canonical_repo(args.repo)
+        found = spec.review(
+            repo,
+            git.resolve_commit(repo, args.sha),
+            git.resolve_commit(repo, args.base),
+            Path(args.plan).read_text() if args.plan else "",
+            args.prd,
+            args.phase,
+            f"spec-{paths.new_run_id()}",
+        )
+    elif args.run:
+        found = spec.for_run(queue.resolve(args.run))
+    else:
+        die("name a run, or a commit with --sha and --base")
+    print("\n".join(spec.render(found)))
+    return 0
+
+
+def cmd_audit_memory(args: argparse.Namespace) -> int:
+    """Prints a repository's audit memory, or checks a seed key against its commits or a diff."""
+    repo = git.canonical_repo(args.repo)
+    if not args.key:
+        if args.leaks:
+            die("--leaks needs the --key of the seed")
+        print("\n".join(audit_memory.render(audit_memory.load(Path(repo) / audit_memory.FILE))))
+        return 0
+    key = json.loads(Path(args.key).read_text())
+    if args.leaks:
+        found = audit_memory.leaks(audit_memory.prompt_diff(args.leaks), key)
+        print("\n".join(f"leak: {name}" for name in found) or "no name of the seed in the diff")
+        return 1 if found else 0
+    problems = audit_memory.check_key(os.path.realpath(args.repo), key)
+    print("\n".join(problems) or f"key holds: {len(key.get('cases', {}))} case(s)")
+    return 1 if problems else 0
 
 
 def cmd_ack(args: argparse.Namespace) -> int:
@@ -1222,11 +1600,11 @@ def cmd_audit_rules(args: argparse.Namespace) -> int:
 
 
 def _rules_of(repo: str, path: str | None, sha: str) -> config.Rules:
-    """Returns the rules of the --config file, else of the protected verify.yml; exits on none."""
+    """Returns the rules of the --config file, else of the protected verify.json; exits on none."""
     if path:
         if not Path(path).is_file():
             die(f"--config {path} is not a file")
-        return config.parse_rules(config.load_yaml(Path(path).read_text(), path), path)
+        return config.read_rules(Path(path).read_text(), path)
     found = config.load(repo, sha).config.rules
     if found is None:
         die(f"{config.VERIFY_PATH} of {repo} has no rules: section; pass --config FILE")
@@ -1255,14 +1633,15 @@ def cmd_rules_baseline(args: argparse.Namespace) -> int:
 
 
 def cmd_simplify_decide(args: argparse.Namespace) -> int:
-    """Records the operator's decision on a simplify queue item: the next pass fixes or skips it."""
+    """Records the operator's decision on a simplify queue item: the next pass fixes or skips it,
+    or it was fixed by hand."""
     repo = git.canonical_repo(args.repo)
     item = backlog.decide(repo, args.item, args.decision, args.why)
-    then = (
-        "the next simplify pass fixes it"
-        if item.status == backlog.ACCEPTED
-        else "no pass proposes it again"
-    )
+    then = {
+        backlog.ACCEPTED: "the next simplify pass fixes it",
+        backlog.REJECTED: "no pass proposes it again",
+        backlog.DONE: "fixed by hand, closed",
+    }[item.status]
     print(f"{item.id} {item.status}: {then}")
     return 0
 
@@ -1327,11 +1706,17 @@ def cmd_verify_p0(args: argparse.Namespace) -> int:
     return 0
 
 
-def _drop_queued(current: RunState) -> None:
-    """Cancels the run when it is still queued."""
-    if current.status == "queued":
-        current.status = "cancelled"
-        current.ended = now_iso()
+def _drop_queued(reason: str) -> Callable[[RunState], None]:
+    """Returns the update that cancels a run when it is still queued, recording `reason`."""
+
+    def drop(current: RunState) -> None:
+        """Cancels the run when it is still queued."""
+        if current.status == "queued":
+            current.status = "cancelled"
+            current.ended = now_iso()
+            current.error = reason or None
+
+    return drop
 
 
 def _request_cancel(current: RunState) -> None:
@@ -1340,21 +1725,31 @@ def _request_cancel(current: RunState) -> None:
 
 
 def cmd_cancel(args: argparse.Namespace) -> int:
-    """Cancels a run; a release run takes the QA runs of its phases with it."""
+    """Cancels a run; a release run takes the QA runs of its phases with it. A ticket still
+    waiting is withdrawn: only its requester's phases leave the pending release."""
+    if pending.is_ticket(args.run):
+        ticket = pending.resolve(args.run)
+        if ticket.status == "started":
+            print(
+                f"ticket {ticket.id}: release run {ticket.run} already started for every "
+                f"requester; `qg cancel {ticket.run}` cancels it for all"
+            )
+            return 1
+        pending.withdraw(ticket.id)
+        print(f"withdrew ticket {ticket.id}: {', '.join(ticket.phases)}")
+        return 0
     run_id = queue.resolve(args.run)
-    status = _cancel(run_id)
     for kid in release.children(run_id):
         if kid.status in ("queued", "running"):
-            _cancel(kid.id)
-    return status
+            _cancel(kid.id, f"release {run_id} was cancelled")
+    return _cancel(run_id)
 
 
-def _cancel(run_id: str) -> int:
+def _cancel(run_id: str, reason: str = "") -> int:
     """Cancels a queued run at once, or stops a running one and tears its sandbox down."""
     state = queue.load(run_id)
     if state.status == "queued":
-        if queue.update(run_id, _drop_queued).status == "cancelled":
-            notify.finished(run_id)
+        if queue.update(run_id, _drop_queued(reason)).status == "cancelled":
             print(f"cancelled queued run {run_id}")
             return 0
     elif state.status != "running":
@@ -1382,15 +1777,16 @@ def _check_docker() -> tuple[str, str]:
 
 
 def _check_systemd() -> tuple[str, str]:
-    """Checks user scopes with a CPU quota can be created, and that nice and ionice exist."""
-    missing = [tool for tool in ("systemd-run", "nice", "ionice") if not shutil.which(tool)]
+    """Checks user scopes with a CPU quota can be created, and that nice, ionice and choom exist."""
+    tools = ("systemd-run", "nice", "ionice", "choom")
+    missing = [tool for tool in tools if not shutil.which(tool)]
     if missing:
         return "fail", f"{', '.join(missing)} not found on PATH"
     probe = ["systemd-run", "--user", "--scope", "--quiet", "-p", "CPUQuota=100%", "true"]
     result = proc.run(probe)
     if result.returncode != 0:
         return "fail", (result.stderr.strip().splitlines() or ["systemd-run failed"])[0]
-    return "ok", "user scopes with CPUQuota work; nice and ionice found"
+    return "ok", "user scopes with CPUQuota work; nice, ionice and choom found"
 
 
 def _check_tool(name: str) -> tuple[str, str]:
@@ -1490,7 +1886,7 @@ def cmd_disable(args: argparse.Namespace) -> int:
 
 def cmd_runner(args: argparse.Namespace) -> int:
     """Runs the daemon in the foreground."""
-    return runner.serve()
+    return runner.serve(_start_pending_releases)
 
 
 def cmd_board(args: argparse.Namespace) -> int:
@@ -1643,6 +2039,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--phases", help="with --release: the phases, PRD:PHASE separated by commas")
     p.add_argument(
+        "--label",
+        help="with --release on a batch_only repository: who asks, shown to the other requesters "
+        "(default: the current directory)",
+    )
+    p.add_argument(
         "--plan-dir",
         help="with --release: a directory holding one plan per phase, named like F01-P1.md",
     )
@@ -1694,15 +2095,16 @@ def build_parser() -> argparse.ArgumentParser:
     p = command(
         "init",
         cmd_init,
-        "onboard or reform a repository: detect its layout at the protected ref, propose "
-        "verify.yml (a minimal file, or the optional sections it lacks), count the rules",
+        "onboard or reform a repository: detect its layout at the protected ref, write "
+        "verify.json (a minimal file, or the optional sections it lacks), the note for coding "
+        "agents and the qg skill, count the rules; it never commits",
     )
     p.add_argument("--repo", default=".", help="repository path (default: current directory)")
-    p.add_argument("--profile", default="python-layered", help="architecture rules profile")
+    p.add_argument("--profile", help="architecture rules profile (default: by the layers found)")
     p.add_argument(
-        "--write",
+        "--dry-run",
         action="store_true",
-        help="write .claude/verify.yml into the working tree (default: print the proposal)",
+        help="print what init would write; write nothing",
     )
     p.add_argument(
         "--no-baseline", action="store_true", help="skip the whole-tree count of the rules"
@@ -1716,6 +2118,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--repo", default=".", help="worktree to check (default: current directory)")
     p.add_argument("--ref", default="HEAD", help="commit to check (default: HEAD)")
+    p.add_argument(
+        "--since",
+        default="",
+        help="measure the change from this ancestor of the commit (default: its merge-base with "
+        "the base branch; on the base branch's own line, the commit before it)",
+    )
 
     p = command(
         "nightly",
@@ -1781,8 +2189,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = command(
         "check",
         cmd_check,
-        "exit 0 only when the commit's tree is verified for the env; records it as that env's "
-        "last deploy (the deploy scripts' guard) unless --dry-run",
+        "exit 0 only when the commit's tree, or a parent it is the clean merge of, is verified "
+        "for the env; records it as that env's last deploy (the deploy scripts' guard) unless "
+        "--dry-run",
     )
     p.add_argument(
         "--dry-run", action="store_true", help="only report the verdict; record no deploy"
@@ -1796,6 +2205,57 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("sha")
     p.add_argument("--env", choices=config.ENVS, required=True)
     p.add_argument("--repo", default=".")
+
+    p = command(
+        "escape",
+        cmd_escape,
+        "record a defect found after a deploy: the commit that brought it, the one that fixed it "
+        "(default HEAD) and its cause",
+    )
+    p.add_argument("brought", help="the commit that brought the defect")
+    p.add_argument(
+        "cause",
+        choices=escapes.CAUSES,
+        help="requirement: it was missing or unclear; build: it was clear and built wrong; "
+        "unknown: nobody can tell",
+    )
+    p.add_argument("what", help="the defect, as whoever found it would say it")
+    p.add_argument("--fixed", default="HEAD", help="the commit that fixed it (default HEAD)")
+    p.add_argument("--repo", default=".")
+
+    p = command(
+        "escapes",
+        cmd_escapes,
+        "per repo and env, the deploys of the window and how many needed a fix later, split by "
+        "what qg had said",
+    )
+    p.add_argument("--days", type=int, default=escapes.WINDOW_DAYS)
+
+    p = command(
+        "spec",
+        cmd_spec,
+        "report only: what a phase's spec and criteria ask that its code does not do as asked, "
+        "and what it adds unasked",
+    )
+    p.add_argument("run", nargs="?", default="")
+    p.add_argument("--sha", help="review this commit instead of a run (with --base)")
+    p.add_argument("--base", default="", help="the commit the phase started from")
+    p.add_argument("--plan", default="", help="the phase's plan file")
+    p.add_argument("--prd", default="")
+    p.add_argument("--phase", default="")
+    p.add_argument("--repo", default=".")
+
+    p = command(
+        "audit-memory",
+        cmd_audit_memory,
+        "a repository's audit memory (problems, attempts, noise floors); with --key, check a "
+        "seed's answer key against its commits, or with --leaks a qg diff against the seed",
+    )
+    p.add_argument("--repo", default=".")
+    p.add_argument("--key", default="", help="a seed's answer key (JSON)")
+    p.add_argument(
+        "--leaks", default="", help="a qg commit range whose prompts and skills to check"
+    )
 
     p = command(
         "ack", cmd_ack, "acknowledge a P1 finding of a run: an open P1 blocks until acknowledged"
@@ -1844,16 +2304,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--repo", default=".", help="repository path (default: current directory)")
     p.add_argument("--base", required=True, help="the commit the change starts from")
     p.add_argument("--head", required=True, help="the commit of the change")
-    p.add_argument("--config", help="a YAML file holding only `rules:`, used instead of verify.yml")
+    p.add_argument("--config", help="a JSON file holding only `rules`, used instead of verify.json")
     p = checks.add_parser("baseline", help="count every violation at HEAD: per rule, top files")
     p.set_defaults(handler=cmd_rules_baseline)
     p.add_argument("--repo", default=".", help="repository path (default: current directory)")
-    p.add_argument("--config", help="a YAML file holding only `rules:`, used instead of verify.yml")
+    p.add_argument("--config", help="a JSON file holding only `rules`, used instead of verify.json")
 
     p = command(
         "simplify-decide",
         cmd_simplify_decide,
-        "accept (the next simplify pass fixes it) or reject a simplify queue item",
+        "accept (the next simplify pass fixes it), reject or mark done (fixed by hand) a simplify "
+        "queue item",
     )
     p.add_argument("item", help="the item id, e.g. S-1a2b3c")
     p.add_argument("decision", choices=backlog.DECISIONS)
@@ -1866,7 +2327,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("run")
     p.add_argument("--reason", required=True)
 
-    p = command("cancel", cmd_cancel, "cancel a queued or running run")
+    p = command(
+        "cancel", cmd_cancel, "cancel a queued or running run, or withdraw a release ticket"
+    )
     p.add_argument("run")
 
     p = command(

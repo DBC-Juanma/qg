@@ -20,7 +20,7 @@ UNWALKABLE_MARKERS = re.compile(
 BOLD_SPAN = re.compile(r"\*\*([^*\n]+)\*\*")
 SUBJECT_TYPE = re.compile(r"^\S+ (\w+)(?:\([^)]*\))?!?:")
 QUIET_TYPES = frozenset({"test", "docs", "style", "chore", "ci", "build"})
-QUIET_DIRS = frozenset({"tests", "__tests__", "e2e", "docs", "tasks", ".claude", ".github"})
+QUIET_DIRS = frozenset({"tests", "__tests__", "e2e", "docs", "tasks", ".claude", ".qg", ".github"})
 QUIET_GLOBS = ("*.md", "*.test.*", "*.spec.*", "test_*", "*_test.*", "*.snap")
 
 

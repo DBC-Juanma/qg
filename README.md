@@ -32,7 +32,7 @@ qg verify ──> queue ──> admission ──> setup ──┬──> static 
 ```
 
 1. **Queue.** `qg verify --feature "<name>"` resolves the repository, branch, sha and tree, reads
-   `.claude/verify.yml` from the **protected ref** (`master`, else `origin/master`; never the commit being verified),
+   `.qg/verify.json` from the **protected ref** (`master`, else `origin/master`, `main`, `origin/main`; never the commit being verified),
    computes the stages the env policy asks for, and writes the run under `~/.local/state/qg/runs/<id>/`. A newer
    commit of the same repo and branch supersedes a run still queued. A plain verification waits 120 s in the queue
    so a newer commit can supersede it before it boots anything.
@@ -49,26 +49,28 @@ qg verify ──> queue ──> admission ──> setup ──┬──> static 
    at release. It starts when the tests lane has ended, with its own ports and Postgres (`qg-<id>-qapg`): it boots
    the app stack, runs a jailed Claude Code agent with a Playwright MCP browser, then the P0 probe and the P0
    verifier. A failed stage never stops another stage or lane, so one run reports everything that is wrong.
-5. **Verdict.** The run is judged against `deploy.<env>` of verify.yml: the listed stages passed, no blocking
+5. **Verdict.** The run is judged against `deploy.<env>` of verify.json: the listed stages passed, no blocking
    finding (an open P0 the verifier did not refute, an open P1 the operator did not acknowledge). The result goes to
    `report.md`, `report.json`, the run's cycle and the topic pages.
 6. **Teardown.** Always, in a `finally`: the app stacks stop, the `teardown` commands run (the run's Postgres still
    exists), the run's hold on its `services` is released, the `qg-<id>-*` containers are removed, and the detached
    worktree is removed (a worktree used in place is kept; only what qg added is removed).
 7. **Deploy.** The deploy script runs `qg check <sha> --env prod`. It exits 0 only when a finished run of that
-   tree satisfies the whole policy, and then records the sha as the env's last deploy, the base of the next plan.
+   tree (or of a parent the sha is git's clean merge of) satisfies the whole policy, and then records the sha as
+   the env's last deploy, the base of the next plan.
 
 ### Side loops
 
 - **Lite, between iterations.** `qg lite` checks a commit in the foreground in seconds to minutes: static, the rules
   ratchet, the affected tests that need no database, the mutant hunt. No Postgres, stack, agent or queue slot, and
   never a deploy verdict. See [Lite verification](#lite-verification).
-- **Rules ratchet.** With `rules:` in verify.yml, the static stage fails when the commit adds, per rule and file,
+- **Rules ratchet.** With `rules:` in verify.json, the static stage fails when the commit adds, per rule and file,
   more violations than its base held: forbidden imports between layers, banned patterns, new code comments, new
   markdown files. Existing debt never fails a run. See [Architecture rules](#architecture-rules).
 - **Nightly audit and simplify.** `qg nightly` runs the whole suite of master when no verification waits. With
   `--simplify` a headless `/simplify` agent reviews what reached master since the last night, an optional `audit:`
-  runs a security lens first, and the fixes land on an unmerged `qg/simplified/<run>` branch. See
+  runs a security lens first and any quality lenses after it, and the fixes land on an unmerged
+  `qg/simplified/<run>` branch. See
   [Nightly simplify](#nightly-simplify).
 - **Cycles and pages.** Every run of one feature or PRD phase joins a cycle. After each run qg rebuilds one HTML
   page per walked QA topic; the Claude session that asked for the run publishes them as artifacts. See
@@ -87,7 +89,7 @@ qg runs on **Linux only**: every stage runs in a `systemd-run` scope of the user
 |---|---|---|
 | everything | Python 3.12, [`uv`](https://docs.astral.sh/uv/) | `uv` installs qg and the right Python |
 | everything | `git`, `curl` | |
-| everything | systemd user session (`systemd-run`, `systemctl --user`), cgroup v2, `nice`, `ionice` | the default on current distributions |
+| everything | systemd user session (`systemd-run`, `systemctl --user`), cgroup v2, `nice`, `ionice`, `choom` (util-linux) | the default on current distributions |
 | everything | Docker Engine, usable without `sudo` | runs the Postgres container of each run |
 | agent stages | `bubblewrap` at `/usr/bin/bwrap` | the jail of every agent |
 | agent stages | [Claude Code](https://code.claude.com/docs) (`claude` on `PATH`), logged in | |
@@ -156,23 +158,23 @@ turns the switch off again (a run in flight finishes); `qg status` then shows
 
 ```bash
 cd /path/to/repo
-qg init                 # dry run: prints what it detected and the proposed verify.yml as a diff
-qg init --write         # writes .claude/verify.yml into the working tree; never commits
+qg init                 # writes .qg/verify.json, the note for coding agents and the qg skill; never commits
+qg init --dry-run       # only prints what it detected and what it would write
 ```
 
-`qg init` reads the git tree of the protected ref and detects the Python project (`uv.lock` is required), ruff, the
+`qg init` reads the git tree of the protected ref and detects the toolchains (uv by `uv.lock`, cargo by `Cargo.toml`, go by `go.mod`; none is required), ruff, the
 yarn packages, the test and unit-test directories, and the layers of the rules profile. For a repository without
-verify.yml it proposes a whole minimal file; for one that has it, only the optional `rules:` and `lite:` sections it
+verify.json it proposes a whole minimal file; for one that has it, only the optional `rules:` and `lite:` sections it
 lacks, appended byte for byte. Values to check are printed as `review` lines. See
 [Onboarding a repository](#onboarding-a-repository).
 
-### 5. Commit verify.yml to the protected ref
+### 5. Commit verify.json to the protected ref
 
-qg reads `.claude/verify.yml` **only** from `refs/heads/master`, else `refs/remotes/origin/master`, never from the
+qg reads `.qg/verify.json` **only** from `refs/heads/master`, else `refs/remotes/origin/master`, never from the
 working tree or the branch being verified. Until the file is on master, `qg verify` and `qg check` refuse the
-repository. A repository whose default branch is only `main` has no protected ref: create a local `master`.
+repository. A repository without a `master` uses `main` (else `origin/main`) as its protected ref.
 
-Restart the runner before a verify.yml commit adds a key the running daemon does not know:
+Restart the runner before a verify.json commit adds a key the running daemon does not know:
 
 ```bash
 systemctl --user restart qg-runner.service     # when no run is in flight
@@ -189,8 +191,12 @@ own scope and the new daemon re-adopts it.
 When the app stacks need a long-running dependency that nothing else keeps up (a vector store, a model server), list
 its systemd **user** units under `services:`:
 
-```yaml
-services: ["vector-store.service"]
+```json
+{
+  "services": [
+    "vector-store.service"
+  ]
+}
 ```
 
 The contract:
@@ -219,41 +225,64 @@ the static stage. See [Architecture rules](#architecture-rules).
 | closing a phase | `qg verify --feature "<name>" --prd F01 --phase P1 --plan plan.md` | every stage, QA included |
 | a release | `qg verify --release --phases F01:P1,F02:P1 --plan-dir plans/` | shared stages once, one QA per phase, one verdict |
 | following a run | `qg wait <id>` | exit 0 READY, 1 NOT READY |
-| before deploy | `qg check <sha> --env prod` | exit 0 only for a verified tree; records the deploy |
+| before deploy | `qg check <sha> --env prod` | exit 0 only for a verified tree, or its clean merge with the branch it is merged into; records the deploy |
 
 A verification without `--prd` and `--phase` leaves QA out on its own; `--no-qa` makes it explicit and also leaves
 QA out of a phase close. P0 and P1 findings are fixed and re-verified with `qg retest <id>`; P2 and P3 are fixed
 and closed with `qg fixed`.
 
-### Minimal verify.yml
+### Minimal verify.json
 
-```yaml
-version: 1
-deps:
-  python_sync: "uv sync --frozen"
-postgres: {image: "postgres:16-alpine", db: "app_verify"}
-stages:
-  static: ["uv run ruff check .", "uv run ruff format --check ."]
-  backend: ["DATABASE_URL={pg_url_async} uv run pytest -q tests"]
-deploy:
-  prod: {stages: [static, backend]}
-  staging: {stages: [static, backend]}
+```json
+{
+  "version": 1,
+  "deps": {
+    "python_sync": "uv sync --frozen"
+  },
+  "postgres": {
+    "image": "postgres:16-alpine",
+    "db": "app_verify"
+  },
+  "stages": {
+    "static": [
+      "uv run ruff check .",
+      "uv run ruff format --check ."
+    ],
+    "backend": [
+      "DATABASE_URL={pg_url_async} uv run pytest -q tests"
+    ]
+  },
+  "deploy": {
+    "prod": {
+      "stages": [
+        "static",
+        "backend"
+      ]
+    },
+    "staging": {
+      "stages": [
+        "static",
+        "backend"
+      ]
+    }
+  }
+}
 ```
 
 This is close to what `qg init` proposes for a Python repository with ruff and a `tests/` directory; `qg init` leaves
 passing the run's database (`{pg_url_async}`) to you as a `review` line, and adds `rules:` when it detects layers. Add `playwright` and
 `qa` to `stages` and to `deploy.prod` once configured, `affected:` to run only the tests a change needs, then
-`lite:` and `rules:`. The full schema is in [verify.yml](#verifyyml).
+`lite:` and `rules:`. The full schema is in [verify.json](#verifyyml).
 
 ## Troubleshooting
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Runs stay queued and the runner's journal (`journalctl --user -u qg-runner`) repeats `qg runner: start failed` with `unknown key(s)`; or a run ends `error` with `runner failed: ... unknown key(s)` | the daemon started before qg learned a key that master's verify.yml now uses | `systemctl --user restart qg-runner.service`, when no run is in flight; then `qg resume` an errored run |
+| Runs stay queued and the runner's journal (`journalctl --user -u qg-runner`) repeats `qg runner: start failed` with `unknown key(s)`; or a run ends `error` with `runner failed: ... unknown key(s)` | the daemon started before qg learned a key that master's verify.json now uses | `systemctl --user restart qg-runner.service`, when no run is in flight; then `qg resume` an errored run |
 | `qg status` shows `paused: the operator has not activated qg`; `qg wait` exits 4 | the switch is off | `qg enable` |
-| `qg verify` says `<ref> has no .claude/verify.yml: merge the verify configuration into <ref> first` | verify.yml is not on master | commit it to master; qg never reads it from the branch |
-| `qg verify` says `has neither refs/heads/master nor refs/remotes/origin/master` | the repository has no master | create a local `master` |
-| The report says `verify.yml changed in this branch: not used` | the branch edits verify.yml | expected: merge the change to master to make it count |
+| `qg verify` says `<ref> has no .qg/verify.json: merge the verify configuration into <ref> first` | verify.json is not on master | commit it to master; qg never reads it from the branch |
+| `qg verify` says `has none of refs/heads/master, refs/remotes/origin/master, refs/heads/main, refs/remotes/origin/main` | the repository has neither master nor main | create a local `master` or `main` |
+| The report says `verify.json changed in this branch: not used` | the branch edits verify.json | expected: merge the change to master to make it count |
 | Run ends `error`: `services <unit> did not start` | a `services` unit failed | `systemctl --user status <unit>` and `journalctl --user -u <unit>`; fix the unit, then `qg resume <id>` |
 | Run ends `error`: `infrastructure, not the code: ...` stack not ready | the QA stack did not boot within 10 minutes, or died | read `logs/qa-stack.log`; a plain verification is queued again once automatically |
 | Run ends `error` naming a usage limit or disabled access | the Claude account cannot run the agent | wait for the reset time it prints, or log in to another account; never retried automatically |
@@ -265,6 +294,9 @@ passing the run's database (`{pg_url_async}`) to you as a `review` line, and add
 | `waiting for disk: N GiB free` | less than 10 GiB free on the state root | the runner prunes under pressure every 5 minutes; `qg prune --dry-run` shows what it would free |
 | `waiting for another run's playwright stage` or `qa boot lock` | one Playwright stage and one QA stack boot at a time on the machine | wait |
 | A stage fails with `out of memory in lane <lane>` | the kernel killed a command at the lane's `memory_max` | raise `resources.lanes.<lane>.memory_max` |
+| `qg verify` refuses: `verifies only joint batches on master: ... is not its tip` | the repository sets `verify.batch_only` | `qg lite` on the branch, merge it into master; the batch is verified from master's tip |
+| `qg verify` (not `--release`) refuses: `verifies one batch at a time: run <id> ... is queued` (or `running`) | `verify.batch_only` and a verify run of the repository in flight | let it end (`qg wait <id>`), then queue the next batch |
+| `qg verify --release` prints `queued release request tk-...` and `waits behind run <id>` | `verify.batch_only` and a run of the repository in flight (or release requests already waiting) | nothing: the request joined the pending release; `qg wait tk-...` blocks until the release that carries it ends, `qg report tk-...` prints its report, `qg cancel tk-...` withdraws only your phases |
 | `qg verify` refuses: `has uncommitted changes ... commit or stash first` | the worktree is dirty | commit; qg verifies a commit |
 | `qg verify` refuses: `cycle ... was closed when <sha> was deployed` | the phase shipped | open a new phase with a new `--feature`; `--reopen "<reason>"` only after a rollback |
 | `qg verify` refuses: plan `has topics the QA agent cannot walk` | plan topics marked manual, operator or real account | move them out of the plan, or pass `--allow-manual` |
@@ -285,7 +317,7 @@ Every command that takes a run id accepts a unique prefix. Run ids are `YYYYMMDD
 |---|---|
 | `qg verify --feature TEXT [options]` | Queues a verification of one commit; see below. |
 | `qg verify --release --phases F01:P1,F02:P1 --plan-dir DIR [--ref] [--env] [--base]` | Queues one release: see [Release gate](#release-gate). `--feature` is not needed. |
-| `qg lite [--repo PATH] [--ref HEAD]` | Checks a commit now, in the foreground, with static, rules, the affected tests that need no database and the mutant hunt; exit 0 green, 1 red. Never queued and never a deploy verdict (see [Lite verification](#lite-verification)). |
+| `qg lite [--repo PATH] [--ref HEAD] [--since REF]` | Checks a commit now, in the foreground, with static, rules, the affected tests that need no database and the mutant hunt; exit 0 green, 1 red. Never queued and never a deploy verdict (see [Lite verification](#lite-verification)). |
 | `qg nightly [--repo] [--ref REF] [--feature nightly] [--simplify] [--since REF] [--dry-run]` | Queues every test of a commit (default: the protected master), no QA, no base. Never a deploy gate (`qg check` and reuse ignore it), never supersedes a verification and starts only when no verification waits. One a waiting verification cannot start beside is stopped and queued again (`preempted for run <id>; queued again as run <id>`) as often as that happens; the new run reuses only what its own earlier attempts passed and runs the rest, the stage it was stopped in included. `qg cancel` still cancels it for good. `--simplify`: see [Nightly simplify](#nightly-simplify). |
 | `qg wait <id> [--timeout S]` | Polls `state.json` every 5 s, one line per stage transition, and follows a run that ended `error` and was queued again to its retry. Exit 0 READY, 1 NOT READY, 2 cancelled, interrupted, superseded or error, 3 timeout, 4 while qg is paused. Cheap; if it dies the run goes on. |
 | `qg retest <id> [--allow-manual]` | Queues a new run for the same repo, branch tip and feature with `retest_of=<id>`. Never deduplicated, and nothing is reused. Not for a nightly run. |
@@ -316,7 +348,7 @@ What `qg verify` does:
 
 - Resolves the canonical repository (the real path of the git common dir's parent, so every worktree of one
   repository is the same repo), branch (`detached` when none), sha and tree. Refuses a repository whose master has
-  no `.claude/verify.yml`.
+  no `.qg/verify.json`.
 - Prints the existing run and queues nothing when a finished run of the same repo and tree already satisfies the
   asked stage set (unless `--force`).
 - Otherwise queues the run (superseding a queued run of the same repo and branch), appends it to its cycle and prints
@@ -332,8 +364,11 @@ What `qg verify` does:
 
 | Command | What it does |
 |---|---|
-| `qg check <sha> --env prod\|staging [--repo PATH] [--dry-run] [--unverified REASON]` | Exit 0 only when a finished run of that sha's tree satisfies the env policy. On OK it records the sha in `deployed.json` (the base of the next plan) and closes the cycle of the run (of every phase run for a release); `--dry-run` records nothing. A run that simplified verified another tree, so the requested sha is NOT VERIFIED until `qg/simplified/<run-id>` is fast-forwarded into the branch; the output names the ref. `--unverified` skips the check, appends `{when, repo, sha, tree, env, reason, last_run_id, open_findings}` to `overrides.log`, prints a loud warning and exits 0. |
+| `qg check <sha> --env prod\|staging [--repo PATH] [--dry-run] [--unverified REASON]` | Exit 0 only when a finished run of that sha's tree satisfies the env policy, or, when that tree has no finished run, when the sha is a merge of two parents, one of which (the verified parent) has such a run and is not already held by the env's last recorded deploy (unless that deploy is this sha, checked again), and the sha's tree is exactly git's clean automatic merge of the two (`git merge-tree --write-tree`): a release merged into a master that moved during its run passes without a new run. The OK line names the verified parent and the base, the commits the run never saw are printed (20 and a count) and recorded as the deploy's warnings, so `qg escapes` counts it `warned`, never `clean`; a merge resolved or edited by hand, or whose own tree has a NOT READY run, is NOT VERIFIED. Known gap: a READY master tip never deployed to that env counts as a verified parent, so a clean merge of an unverified branch into it passes, listed as unseen commits. On OK it records the sha in `deployed.json` (the base of the next plan) and closes the cycle of the run (of every phase run for a release); `--dry-run` records nothing. A run that simplified verified another tree, so the requested sha is NOT VERIFIED until `qg/simplified/<run-id>` is fast-forwarded into the branch; the output names the ref. `--unverified` skips the check, appends `{when, repo, sha, tree, env, reason, last_run_id, open_findings}` to `overrides.log`, prints a loud warning and exits 0. |
 | `qg deployed <sha> --env prod\|staging [--repo PATH]` | Sets the last-deployed record by hand. |
+| `qg escape <brought> <requirement\|build\|unknown> "<what>" [--fixed SHA] [--repo PATH]` | Records a defect found after a deploy: the commit that brought it, the one that fixed it (default HEAD, must come after) and its cause. |
+| `qg escapes [--days 60]` | Per repo and env, the deploys of the window, how many first shipped a defect fixed later, split by what qg had said (clean, minor, warned, unverified, by hand) and by cause. |
+| `qg spec <run>` (or `--sha --base --plan --prd --phase`) | Report only: one confined agent reads the phase's `--plan` and the criteria its tests carry against the phase's own commits (those whose subject names it, else the whole diff) and the code, and lists what is missing, partial, wrong or unasked, each quoting the spec or naming a line. A phase run (`--prd`, `--phase`, a base) runs it after its QA pass; it never changes the verdict. |
 
 **Findings**
 
@@ -363,7 +398,7 @@ What `qg verify` does:
 
 | Command | What it does |
 |---|---|
-| `qg init [--repo PATH] [--profile python-layered] [--write] [--no-baseline]` | Onboards or reforms a repository (see [Onboarding a repository](#onboarding-a-repository)). Dry run unless `--write`; never commits. |
+| `qg init [--repo PATH] [--profile NAME] [--dry-run] [--no-baseline]` | Onboards or reforms a repository (see [Onboarding a repository](#onboarding-a-repository)). Dry run unless `--write`; never commits. |
 | `qg rules check --base SHA --head SHA [--repo PATH] [--config FILE]` | Prints the rule violations `--head` adds over `--base`, then one summary line. Exit 0 when it adds none, 1 otherwise. |
 | `qg rules baseline [--repo PATH] [--config FILE]` | Counts every violation at `HEAD`, per rule (with its change since the previous snapshot) and for the 20 files that hold most, and stores the snapshot. Reads git objects only. |
 | `qg simplify-queue [--repo] [--all] [--lens L] [--severity P0,P1]` | Lists what simplify passes and the audit left alone, to decide. |
@@ -375,7 +410,7 @@ What `qg verify` does:
 | Command | What it does |
 |---|---|
 | `qg status [--all]` | Enabled or paused, service state, the four slots, the queue with why each run waits, the last-deployed record per repo and env, and the last run per repo and branch (id, sha, env, verdict, open P0/P1, when, feature). |
-| `qg doctor` | Checks docker, systemd-run (a user scope with `CPUQuota`, `nice`, `ionice`), uv, git, claude, curl, the state root, free disk (10 GiB), free ports (21000-21999) and the image tool. |
+| `qg doctor` | Checks docker, systemd-run (a user scope with `CPUQuota`, `nice`, `ionice`, `choom`), uv, git, claude, curl, the state root, free disk (10 GiB), free ports (21000-21999) and the image tool. |
 | `qg enable` / `qg disable` | Create or remove `~/.local/state/qg/enabled`. |
 | `qg runner` | The daemon loop, in the foreground. systemd runs it. |
 | `qg install-service` | Copies `systemd/qg-runner.service` to `~/.config/systemd/user/`, records node and npx, runs `systemctl --user daemon-reload`. Enables and starts nothing. |
@@ -399,97 +434,309 @@ cache/venvs/<sha256(uv.lock)[:16]>   cache/node/<package>-<sha256(yarn.lock)[:16
 calibration/  simplify-queue/  audit/semgrep/  audit/ledger/  lite/  rules/  shadow.jsonl
 ```
 
-### verify.yml
+### verify.json
 
 Read from the repository's **protected ref**: `refs/heads/master` if it exists, else `refs/remotes/origin/master`
 (the local master wins because the operator keeps master local and pushes nothing without an OK, so `origin/master`
-lags). It is never read from the commit being verified, so a branch cannot rewrite its own stage commands or poison
+lags), else `refs/heads/main`, else `refs/remotes/origin/main`. It is never read from the commit being verified, so a branch cannot rewrite its own stage commands or poison
 the shared dependency caches. The ref is resolved fully qualified with `git rev-parse --verify --end-of-options`, so
-a branch or tag named like a ref cannot stand in, and the file is read as `<sha>:.claude/verify.yml` of that sha.
-The sha is recorded in the run state and report. When the verified commit's verify.yml differs, the report and
-`verify` say "verify.yml changed in this branch: not used". If the protected ref has no verify.yml, `verify` and
+a branch or tag named like a ref cannot stand in, and the file is read as `<sha>:.qg/verify.json` of that sha.
+The sha is recorded in the run state and report. When the verified commit's verify.json differs, the report and
+`verify` say "verify.json changed in this branch: not used". If the protected ref has no verify.json, `verify` and
 `check` refuse.
 
-The schema is closed: an unknown key is an error that names its path. The YAML is parsed strictly: a duplicate key,
-a `<<` merge key, an alias, an anchor or an explicit tag is refused, and every command must be a string. The surface
-map is parsed the same way.
+The schema is closed: an unknown key is an error that names its path. The file is JSON, read only by `qg/configfile.py`,
+which owns its path and format: a duplicate key is refused, and every command must be a string. The surface map
+stays YAML, parsed strictly (no duplicate key, `<<` merge key, alias, anchor or explicit tag).
 
-```yaml
-version: 1
-deps:
-  python_sync: "uv sync --frozen"
-  node_packages: ["frontend", "admin-ui"]
-  node_install: "yarn --cwd {pkg} install --frozen-lockfile"
-postgres: {image: "postgres:16-alpine", db: "app_verify"}
-resources:
-  cpu_quota: "100%"            # the executor
-  memory_max: "1G"
-  lanes: {tests: {cpu_quota: "1000%", memory_max: "11G"}}   # setup, static, tests, qa_stack, qa_agent
-timeouts_minutes: {simplify: 30, static: 5, backend: 15, frontend: 8, playwright: 15, qa: 30, setup: 30, teardown: 5}
-typical_minutes: {backend: 6, qa: 12}   # the estimate when there is no history
-affected:
-  backend: {command: "uv run pytest -q {tests}", always: [], map: [], all: ["tests"], whole_when: []}
-  frontend: [{package: frontend, related: "... {files}", all: "...", whole_when: [], shared: []}]
-stages:
-  static: ["<cmd>", ...]
-  backend: ["<cmd>", ...]
-  frontend: ["<cmd>", ...]
-  simplify:                      # optional: S0's limits and the directories it may edit
-    paths: ["src/", "frontend/src/"]
-    time_limit_minutes: 25
-    max_turns: 150
-    max_cost_usd: 10
-  playwright:
-    critical: ["frontend/e2e/<spec>.spec.ts", ...]
-    surface_map: "docs/smoke/surface-map.yml"
-    run: "<cmd with {specs}>"
-    shards: 1                    # optional: N > 1 runs the specs as N shards at once
-  qa:
-    boot: "<cmd that boots the app stack and stays in the foreground>"
-    ready_url: "http://localhost:{frontend_port}"
-    ready_marker: "STACK READY"  # optional: the stack log must also print this
-    app_url: "http://localhost:{frontend_port}"
-    api_url: "http://localhost:{backend_port}"
-    surfaces: [{name: "mail catcher", url: "http://localhost:8025", notes: "..."}]   # optional extra pages
-    secrets_env_file: "/abs/path/.env"
-    secrets_keys: ["MODEL_API_KEY", ...]
-    accounts: [{role: "admin", name: "...", email: "...", password: "..."}]
-    time_limit_minutes: 40
-    max_turns: 250
-    max_cost_usd: 15
-    notes_file: ".claude/qa-notes.md"
-probe:                           # optional: the P0 probe and flip (needs affected.backend)
-  dir: "tests/qg_probes/"        # where the probe agent writes test_qg_<finding>.py
-  max_p0: 5
-  max_cost_usd: 3                # per P0 and agent (probe, flip), across its attempts
-  time_limit_minutes: 40         # the whole probe pass of a run
-mutants:                         # optional: the mutant hunt after a passing backend stage (needs affected.backend)
-  max: 12                        # mutants per run, one changed line at a time across the changed files
-  time_limit_minutes: 20         # added to the deadline of a run with the backend stage
-lite:                            # optional: the tests `qg lite` runs (needs affected.backend)
-  command: "uv run pytest -q {tests}"   # runs the selected tests that need no database
-  tests: ["tests/unit/**"]       # globs of the tests that need no database (default: every selected test)
-audit: {lenses: [security], time_limit_minutes: 240}   # optional: the nightly audit
-rules:                           # optional: architecture rules in the static stage
-  profile: python-layered
-  layers: {components: ["app/api/**"], managers: ["app/managers/**"], services: ["app/services/**"], repositories: ["app/repositories/**"]}
-  tests: ["tests/**"]
-  markdown_allow: ["docs/**"]
-  disable: []
-  enforce: true
-teardown: ["<cmd>", ...]
-services: ["vector-store.service"]  # optional: systemd user units the app stacks need
-deploy:
-  prod: {stages: [static, backend, frontend, playwright, qa], max_p0: 0}
-  staging: {stages: [static, backend, frontend, playwright]}
+```json
+{
+  "version": 1,
+  "deps": {
+    "python_sync": "uv sync --frozen",
+    "node_packages": [
+      "frontend",
+      "admin-ui"
+    ],
+    "node_install": "yarn --cwd {pkg} install --frozen-lockfile"
+  },
+  "postgres": {
+    "image": "postgres:16-alpine",
+    "db": "app_verify"
+  },
+  "resources": {
+    "cpu_quota": "100%",
+    "memory_max": "1G",
+    "lanes": {
+      "tests": {
+        "cpu_quota": "1000%",
+        "memory_max": "11G"
+      }
+    }
+  },
+  "timeouts_minutes": {
+    "simplify": 30,
+    "static": 5,
+    "backend": 15,
+    "frontend": 8,
+    "playwright": 15,
+    "qa": 30,
+    "setup": 30,
+    "teardown": 5
+  },
+  "typical_minutes": {
+    "backend": 6,
+    "qa": 12
+  },
+  "affected": {
+    "backend": {
+      "command": "uv run pytest -q {tests}",
+      "always": [],
+      "map": [],
+      "all": [
+        "tests"
+      ],
+      "whole_when": []
+    },
+    "frontend": [
+      {
+        "package": "frontend",
+        "related": "... {files}",
+        "all": "...",
+        "whole_when": [],
+        "shared": []
+      }
+    ]
+  },
+  "stages": {
+    "static": [
+      "<cmd>"
+    ],
+    "backend": [
+      "<cmd>"
+    ],
+    "frontend": [
+      "<cmd>"
+    ],
+    "simplify": {
+      "paths": [
+        "src/",
+        "frontend/src/"
+      ],
+      "time_limit_minutes": 25,
+      "max_turns": 150,
+      "max_cost_usd": 10
+    },
+    "playwright": {
+      "critical": [
+        "frontend/e2e/<spec>.spec.ts"
+      ],
+      "surface_map": "docs/smoke/surface-map.yml",
+      "run": "<cmd with {specs}>",
+      "shards": 1
+    },
+    "qa": {
+      "boot": "<cmd that boots the app stack and stays in the foreground>",
+      "ready_url": "http://localhost:{frontend_port}",
+      "ready_marker": "STACK READY",
+      "app_url": "http://localhost:{frontend_port}",
+      "api_url": "http://localhost:{backend_port}",
+      "surfaces": [
+        {
+          "name": "mail catcher",
+          "url": "http://localhost:8025",
+          "notes": "..."
+        }
+      ],
+      "secrets_env_file": "/abs/path/.env",
+      "secrets_keys": [
+        "MODEL_API_KEY"
+      ],
+      "accounts": [
+        {
+          "role": "admin",
+          "name": "...",
+          "email": "...",
+          "password": "..."
+        }
+      ],
+      "time_limit_minutes": 40,
+      "max_turns": 250,
+      "max_cost_usd": 15,
+      "notes_file": ".claude/qa-notes.md"
+    }
+  },
+  "probe": {
+    "dir": "tests/qg_probes/",
+    "max_p0": 5,
+    "max_cost_usd": 3,
+    "time_limit_minutes": 40
+  },
+  "mutants": {
+    "max": 12,
+    "time_limit_minutes": 20
+  },
+  "lite": {
+    "command": "uv run pytest -q {tests}",
+    "tests": [
+      "tests/unit/**"
+    ]
+  },
+  "audit": {
+    "lenses": [
+      "security"
+    ],
+    "time_limit_minutes": 240
+  },
+  "rules": {
+    "profile": "python-layered",
+    "layers": {
+      "components": [
+        "app/api/**"
+      ],
+      "managers": [
+        "app/managers/**"
+      ],
+      "services": [
+        "app/services/**"
+      ],
+      "repositories": [
+        "app/repositories/**"
+      ]
+    },
+    "tests": [
+      "tests/**"
+    ],
+    "markdown_allow": [
+      "docs/**"
+    ],
+    "disable": [],
+    "enforce": true
+  },
+  "verify": {
+    "batch_only": true
+  },
+  "teardown": [
+    "<cmd>"
+  ],
+  "services": [
+    "vector-store.service"
+  ],
+  "containers": {
+    "qdrant": {
+      "image": "qdrant/qdrant:v1.12.4",
+      "port_env": [
+        "QDRANT__SERVICE__HTTP_PORT"
+      ],
+      "extra_ports": {
+        "grpc": [
+          "QDRANT__SERVICE__GRPC_PORT"
+        ]
+      },
+      "env": {
+        "QDRANT__SERVICE__HOST": "127.0.0.1"
+      },
+      "data": "/qdrant/storage",
+      "ready": "/readyz",
+      "memory": "1g",
+      "cpus": 2
+    }
+  },
+  "deploy": {
+    "prod": {
+      "stages": [
+        "static",
+        "backend",
+        "frontend",
+        "playwright",
+        "qa"
+      ],
+      "max_p0": 0
+    },
+    "staging": {
+      "stages": [
+        "static",
+        "backend",
+        "frontend",
+        "playwright"
+      ]
+    }
+  }
+}
 ```
 
-**Required:** `version` (must be 1), `deps.python_sync`, `postgres.image` and `.db`, `stages`, `deploy` (at least
+- `resources.cpu_quota`: the executor
+- `resources.lanes`: setup, static, tests, qa_stack, qa_agent
+- `typical_minutes`: the estimate when there is no history
+- `stages.simplify`: optional: S0's limits and the directories it may edit
+- `stages.playwright.shards`: optional: N > 1 runs the specs as N shards at once
+- `stages.qa.ready_marker`: optional: the stack log must also print this
+- `stages.qa.surfaces`: optional extra pages
+- `stages.battery.gate`: optional: run after the reruns with `{labels}` the file
+  `.qg-battery-labels.json` in the checkout, `{"protected_tip": bool, "scenarios": {id: {label,
+  reason}}}` (label `passed`, `always fails`, `flaky k/N` or `infra`); its exit code is the stage's
+  verdict and each stdout line a failure. qg keeps no baseline; the project's gate does. A gate may print a line
+  `known: id1,id2` (the scenario ids its baseline holds; never a failure line): when it exits 0 but more than half of
+  the scenarios `always fail` or did not run and none of those ids is among the known ones, the stage fails saying the
+  gate knew none of the failing ids (a renamed baseline judges nothing). A gate that prints no `known:` line is not
+  second-guessed
+- `probe`: optional: the P0 probe and flip (needs affected.backend)
+- `probe.dir`: where the probe agent writes test_qg_<finding>.py
+- `probe.max_cost_usd`: per P0 and agent (probe, flip), across its attempts
+- `probe.time_limit_minutes`: the whole probe pass of a run
+- `mutants`: optional: the mutant hunt after a passing backend stage (needs affected.backend)
+- `mutants.max`: mutants per run, one changed line at a time across the changed files
+- `mutants.time_limit_minutes`: added to the deadline of a run with the backend stage
+- `lite`: optional: the tests `qg lite` runs (needs affected.backend or lite.test_files)
+- `lite.command`: runs the selected tests that need no database
+- `lite.tests`: globs of the tests that need no database (default: every selected test)
+- `lite.test_files`: for a repository with no `affected.backend`, the globs of its test files; lite runs the ones the
+  commit changes and nothing else (a `*` does not cross a directory: `tests/*.rs` leaves `tests/support/mod.rs` out)
+- `lite.each`: with `lite.test_files`, what `{tests}` holds for each test file, from its `{path}` and `{stem}` (for
+  cargo: `--test {stem}`); default: the path
+- `audit`: optional: the nightly audit
+- `rules`: optional: architecture rules in the static stage
+- `verify.batch_only`: optional: the repository verifies only joint batches. `qg verify` (`--release` too) refuses a
+  ref that is not the tip of the protected branch (run `qg lite` on the branch and merge it), and refuses to queue
+  while another verify run of the repository (any branch, a release or phase run included, never a nightly) is
+  queued or running, naming it. A `--release` request in that case is not refused: it is stored (its phases, the
+  text of each phase plan, `--env`, and `--label` or the current directory as requester) as a ticket `tk-...`
+  and prints what it waits behind and the phases pending from all requesters. Requests coalesce: the pending
+  release is the union of the phases (a phase asked twice keeps the latest plan), all with one `--env`. When
+  every run of the repository has ended, the runner starts ONE release for the whole pending set on the tip of
+  the protected branch at that moment. `qg wait tk-...` then follows that release run, `qg report tk-...`
+  resolves to it, `qg status` lists the pending releases, and `qg cancel tk-...` withdraws only that
+  requester's phases. The pending requests live in the state root (`pending-releases.json`) and survive a
+  runner restart. `qg retest`, `qg resume`, `qg lite` and `qg check` are unaffected
+- `services`: optional: systemd user units the app stacks need
+- `containers`: optional: throwaway containers per lane, started empty like Postgres
+- `containers.qdrant`: on the host network: the image is told its ports and bind address by env
+- `containers.<name>.probe`: optional: what the battery's dependency probe does to the container, one mapping or a
+  list of steps: an HTTP request `{path, method (GET), body (a JSON object), status (200)}` on its port, or `{command}`
+  run with `docker exec <container> sh -c`. Default by image: Qdrant deletes, creates and upserts one point into a
+  throwaway collection `qg_probe`; any other image is not probed
+- `containers.qdrant.port_env`: set to the lane's port, {qdrant_port}
+- `containers.qdrant.extra_ports`: each its own port, {qdrant_grpc_port}
+
+**Any language:** `deps` and `postgres` are optional, so a project that is not Python needs only its own commands:
+`deps.setup` lists commands run in the checkout during setup, in order, after the Python and node installs (for
+example `cargo fetch --locked`); they are not cached by qg. Without `deps.python_sync` no `uv.lock` is needed and no
+Python environment is built. Without `postgres` no database container starts, the `{db}`, `{pg_port}`,
+`{pg_url_async}` and `{pg_url_sync}` placeholders do not exist and a command that uses one is refused. The programs
+the commands run must be on the PATH of `qg-runner.service`.
+
+**Required:** `version` (must be 1), `stages`, `deploy` (at least
 one of `prod`, `staging`) and `deploy.<env>.stages` (at least one stage, none twice). When present,
 `stages.playwright` needs `run` (containing `{specs}`) and `stages.qa` needs `boot`, `ready_url`, `app_url` and
-`api_url`. `deps.node_install` is required when `node_packages` is not empty. In `qa.accounts`, `role`, `email` and
+`api_url`. `postgres`, when present, needs `image` and `db`. `deps.node_install` is required when `node_packages` is not empty. In `qa.accounts`, `role`, `email` and
 `password` are required and `name` is optional; in `qa.surfaces`, `name` and `url`. `secrets_keys` needs
-`secrets_env_file`. `affected.backend` needs `command` and `all`; each `affected.frontend` entry needs `package`,
+`secrets_env_file`. Each `containers.<name>` needs `image` and `port_env`, the environment variables the image reads its
+listening port from (at least one); the name is lowercase letters, digits and `_`, starting with a letter, and not
+`pg`, `backend`, `frontend`, `qapg` or `pg<N>`. `extra_ports` maps a port name (same characters) to the variables of
+one more port the image listens on; `env` maps variable names to fixed values, such as the bind address. No variable
+is set twice, and no `<name>_<extra port>` may equal another container's name. A `port` key is refused: the containers
+run on the host network, so there is no container port to publish.
+`affected.backend` needs `command` and `all`; each `affected.frontend` entry needs `package`,
 `related` and `all`. `probe`, `mutants` and `lite` need `affected.backend`; `probe.dir` is a relative directory
 ending in `/`; `lite.command` must contain `{tests}`. Every stage a deploy policy lists must be configured under
 `stages`; `simplify` in a policy is dropped. A stage list may be empty (the stage passes with `no commands`).
@@ -505,9 +752,12 @@ ending in `/`; `lite.command` must contain `{tests}`. Every stage a deploy polic
 - `stages.simplify`: `time_limit_minutes` 25, `max_turns` 150, `max_cost_usd` 10, `paths` the app source
   directories `src/` and `frontend*/src/` listed in `DEFAULT_SIMPLIFY_PATHS` of `qg/config.py`.
 - `probe`: `max_p0` 5, `max_cost_usd` 3, `time_limit_minutes` 40. `mutants`: `max` 12, `time_limit_minutes` 20.
-  `audit`: `lenses [security]`, `time_limit_minutes` 240.
+  `audit`: `lenses [security]` (any of `security`, `architecture`, `api`, `concurrency`, `performance`,
+  `practices`), `time_limit_minutes` 240.
 - `deploy.<env>.max_p0` 0, `p1_acknowledged` false (read, gates nothing on its own). `playwright.critical`,
-  `teardown`, `services` empty. `rules.enforce` true.
+  `teardown`, `services`, `containers` empty. `rules.enforce` true. `verify.batch_only` false.
+- `containers.<name>`: `memory` 1g (a docker size), `cpus` 2, no `extra_ports`, no `env`, no `data` tmpfs, no
+  `ready` path.
 
 #### Placeholders and environment
 
@@ -517,6 +767,8 @@ a `{name}` is replaced unless a `$` precedes it, so `${X}` and other braces (`{a
 - `{run_id}` `{src}` `{run_dir}` `{backend_port}` `{frontend_port}` `{pg_port}` `{db}`;
 - `{pg_url_async}` (`postgresql+asyncpg://postgres:postgres@127.0.0.1:{pg_port}/{db}`) and `{pg_url_sync}`
   (`postgresql://postgres:postgres@127.0.0.1:{pg_port}/{db}`);
+- `{<name>_port}` and `{<name>_url}` (`http://127.0.0.1:{<name>_port}`) for each of `containers`, the lane's own,
+  and `{<name>_<extra>_port}` / `{<name>_<extra>_url}` for each of its `extra_ports`;
 - `{specs}` in `playwright.run`: the selected specs, space-separated and shell-quoted;
 - `{shard}`, `{shards}`, `{shard_dir}` in a sharded `playwright.run`;
 - `{pkg}` in `deps.node_install`: the absolute path of a temporary copy of the package directory, holding
@@ -528,7 +780,8 @@ The environment of every command is an allowlist of the runner's (`PATH` `HOME` 
 `UV_PYTHON_INSTALL_DIR` `YARN_CACHE_FOLDER` `PLAYWRIGHT_BROWSERS_PATH` `DOCKER_*`), so `DATABASE_URL`, service URLs
 and model keys are never inherited. Added: `UV_PROJECT_ENVIRONMENT` (the cached venv), `UV_FROZEN=1`,
 `PYTHONUNBUFFERED=1` and the placeholders as variables: `QG_RUN_ID` `QG_SRC` `QG_RUN_DIR` `QG_BACKEND_PORT`
-`QG_FRONTEND_PORT` `QG_PG_PORT` `QG_DB` `QG_PG_URL_ASYNC` `QG_PG_URL_SYNC`.
+`QG_FRONTEND_PORT` `QG_PG_PORT` `QG_DB` `QG_PG_URL_ASYNC` `QG_PG_URL_SYNC`, and `QG_<NAME>_PORT` `QG_<NAME>_URL` per
+container.
 
 ### Stages
 
@@ -566,8 +819,13 @@ the lanes; when it fails, every other stage is skipped (`not run: simplify faile
 Commands run as `systemd-run --user --scope -p CPUQuota -p MemoryMax -p MemorySwapMax=0` per lane
 (`resources.lanes`). The defaults sum to 20 cores and 21 GB while the lanes run (executor 100% / 1G, static 200% / 2G,
 tests 1000% / 11G, qa_stack 500% / 5G, qa_agent 200% / 2G); setup, before the lanes, has 1600% / 8G. Docker Postgres
-containers are capped at 1 GB and 2 cores each outside those scopes. `qg cancel` and the janitor stop `qg-<id>.scope`
+containers are capped at 1 GB and 2 cores each outside those scopes, each of `containers` at its `memory` and `cpus`
+(its `data` tmpfs counts against its `memory`). `qg cancel` and the janitor stop `qg-<id>.scope`
 and `qg-<id>-*.scope`. A command killed by the OOM killer fails its stage with "out of memory in lane <lane>".
+Every stage's commands but Playwright's, and the setup installs, run under `choom -n 500` (or the runner's own
+`oom_score_adj` when higher), so under memory pressure the kernel and earlyoom pick them before the Playwright
+browser and the dev server its `webServer` starts, which keep the score they inherit. With earlyoom, keep `node` out
+of `--prefer`: its regex matches the process name, and the dev server is a `node` like any other.
 
 #### How command stages behave
 
@@ -581,9 +839,27 @@ and `qg-<id>-*.scope`. A command killed by the OOM killer fails its stage with "
   lock; each node package's `node_modules` is installed once per `yarn.lock` hash in a temporary copy and then
   hard-linked into the worktree. The cached node files are made read-only (`chmod a-w`), so a run cannot mutate the
   shared cache. Installs use the protected config's commands only.
-- Postgres is `docker run -d --name qg-<id>-pg --tmpfs /var/lib/postgresql/data` on a free port of 21000-21999, and
-  the run waits for `pg_isready`. The container's `postgres` user is a superuser (`POSTGRES_PASSWORD=postgres`), so
+- Postgres is `docker run -d --name qg-<id>-pg --network host --tmpfs /var/lib/postgresql/data <image> postgres -c
+  port=<port> -c listen_addresses=127.0.0.1` on a free port of 21000-21999, and the run waits for `pg_isready -p
+  <port>`. Every qg container runs on the host network: no veth is created and docker0 never changes, so starting
+  one does not make a browser of another run abort its requests with `net::ERR_NETWORK_CHANGED`. The container's `postgres` user is a superuser (`POSTGRES_PASSWORD=postgres`), so
   `CREATEDB` and `DROP DATABASE` work: a stack may drop and recreate the database `postgres.db`.
+- `battery dependency probe`: before the battery and again after an attempt that passed nothing, left no result or
+  lost over half of the scenarios it was asked, qg uses each dependency of the stack for real: each `services` unit is
+  active, Postgres answers `SELECT 1` through psql in its container, each container passes its `probe`. A failing
+  dependency ends the stage as an infrastructure `error` naming it with the probe's response (the run is queued again
+  once like any stack failure) and no scenario is labelled from that attempt. When every failing dependency is a
+  container qg restarts it, boots the stack again and runs the stage once more. Whenever the stage does not pass,
+  `docker logs --tail 400` of every stack container is in the run's `logs/` as `<container>.docker.log`
+  (`<container>-before-restart.docker.log` for the failure that caused a restart). With healthy probes the labels and
+  the gate stand
+- `containers`: every lane (tests, QA, each extra Playwright shard) starts its own copy of each, empty, right after its
+  Postgres: `docker run -d --name qg-<id>-<name>` (`qg-<id>-qa-<name>`, `qg-<id>-<name>-<shard>`) with
+  `--network host`, `--tmpfs <data>`, `--memory`, `--cpus`, `-e <port_env var>=<port>` for its own free port of
+  21000-21999, `-e` likewise for each of `extra_ports` on a port of its own, and `-e` for each of `env`. The lane
+  waits up to 60 s for HTTP 200 at `ready` on 127.0.0.1:<port>, or without `ready` for the port to accept a
+  connection; otherwise setup fails with the container's last log lines. Once ready, setup fails when any of the
+  container's ports listens beyond loopback (per `ss -ltn`): set the image's bind address to 127.0.0.1 in `env`. The tests seed what they need; the container is removed with the others at teardown.
 - `teardown` commands run last, in the worktree with the placeholders and the environment above, after the stacks
   stopped and **before the Postgres container is removed**, so a command can still read the run's database (for
   example to drop the run's vector-store collections). Their output is `logs/teardown.log`. A failing or timed-out
@@ -649,7 +925,12 @@ por F01·P1" instead of repeating the failure.
 
 **Flake hunt.** When the Playwright stage of a release run fails, only the failed tests are run again 3 times with
 the stage's own `run` command (one `file::test` node id for pytest lines, `file:line` for Playwright lines; each
-rerun capped at 10 minutes, and the run's deadline grows by 30). Each failed test is labelled `falla siempre` (failed
+rerun capped at 10 minutes, and the run's deadline grows by 30). A failed test of a serial file (`test.describe.serial`,
+or `test.describe.configure({ mode: 'serial' })`) depends on the tests before it and cannot pass alone, so its whole
+file runs again instead, under the spec path the stage gave it, and the test is still judged by whether its own
+`file:line` failed again. Playwright prints that file relative to its own working directory, which the `run` command
+may move (`yarn --cwd frontend`), so it is matched to the one stage spec ending with it; with none or several, or a
+file qg cannot read, the test runs alone. Each failed test is labelled `falla siempre` (failed
 in all 3) or `intermitente N/3`; the labels show beside the test and its owner and as a tally in the verdict line.
 When every failed test is `intermitente 0/3` (it failed once and passed all its reruns) the stage passes and the
 report lists the tests under "Avisos" as intermittent, to be fixed; any other label keeps the stage failed. The
@@ -685,6 +966,16 @@ retest agent gets only the P0 and P1.
 
 - A successful `qg check <sha> --env <env>` is the moment a deploy script proceeds. On OK it writes `deployed.json`:
   `{<canonical repo>: {<env>: {sha, tree, at}}}`. `qg status` shows it; `qg deployed` sets it by hand.
+- Every deploy is also appended to `deploys.jsonl`: repo, env, sha, tree, time, how it passed
+  (`verified`, `unverified`, `by hand`) and, for a verified one, its run and what that run left
+  open (findings, acknowledged P1s, warnings), so the file alone tells what qg had said. An
+  unverified deploy never becomes the last-deploy record. The first read fills the file with
+  the deploys known before it, marked `backfilled`: the cycles still closed (one deploy per
+  repo, env and commit, a release with its phases, what their runs said read from each run's
+  own files) and every last-deploy record. A deploy rolled back since is not known.
+- `escapes.jsonl` keeps each `qg escape`. `qg escapes` counts a commit deployed twice once, and
+  gives an escape to the oldest deploy of each env that holds the commit that brought it and not the fix; a deploy said `warned` for a
+  warning or a P0/P1 left open (acknowledged), `minor` for only P2/P3, else `clean`.
 - `qg verify --base <sha>`; absent, the base is that record for the repo and env. With a base and no `--plan`, qg
   writes `runs/<id>/plan.md` and records it as the run's plan: `git log --no-merges --format='%h %s' base..sha`,
   then the paths of `git diff --name-only base..sha` grouped by the `surface_map` entries (paths matching no entry
@@ -703,7 +994,7 @@ retest agent gets only the P0 and P1.
 
 ### Onboarding a repository
 
-`qg init [--repo PATH] [--profile python-layered] [--write] [--no-baseline]` reads the git tree of the protected ref
+`qg init [--repo PATH] [--profile NAME] [--dry-run] [--no-baseline]` reads the git tree of the protected ref
 (git objects only, so a bare clone works too) and detects:
 
 - the Python project (`uv.lock` at the root, ruff in `pyproject.toml`);
@@ -714,33 +1005,59 @@ retest agent gets only the P0 and P1.
   betray it (`python-layered`: components `api`, `routers`, `routes`, `endpoints`, `websockets`, `cli`; managers
   `managers`; services `services`; repositories `repositories`, `repos`, `dao`; tests `tests`, `test`). A directory
   counts only when it holds Python files, lies outside every test directory and inside no other match of the same
-  layer; each becomes a `<dir>/**` glob. A layer with no match is left out and reported.
+  layer; each becomes a `<dir>/**` glob. A layer with no match is left out and reported. Without `--profile` it
+  takes `python-layered` when one of its layers is found, else `generic` (no layers, so none is reported missing and
+  `rules:` is proposed all the same);
+- the source files whose comments no lexer of qg reads (`.c`, `.java`, `.sh`, `.tf`, … : `UNREAD` in
+  `qg/languages.py`), named with their counts in a `review` line;
+- the top-level directories that hold source files (Python, TS/JS, Rust, Luau, Go) outside the test directories,
+  `node_modules` and the `.qgignore` patterns below, and the source files at the root, which no directory names;
+- which of `tasks/`, `docs/`, `*.md` and `.claude/` match a path of the tree.
 
 It then proposes the configuration and prints it as a unified diff:
 
-- **verify.yml at the protected ref**: only the optional sections it lacks, appended to its text, which survives
+- **verify.json at the protected ref**: only the optional sections it lacks, appended to its text, which survives
   byte for byte. `rules:` with the detected layers and tests and `enforce: false`, so the first rollout is advisory.
   `lite:` when `affected.backend` exists: its command is `affected.backend.command` without the pytest-xdist options
   after its `pytest` word (`-n`, `--numprocesses`, `--dist`, with their values; a command with an unclosed quote or a
   `$(…)` or backtick substitution is copied as is), so the tests run in one process: for a small selection, workers
   each importing the application cost more than they save. Its `tests` are each unit-test directory and its `/**`
   glob (left out, and said so, when there is none). With both present it proposes nothing: already configured.
-- **no verify.yml**: a whole minimal file: `uv sync --frozen`, the yarn packages, `postgres:16-alpine` and a
-  `<repo>_verify` database, ruff as the static stage when the project uses it, pytest on the test directories as the
-  backend stage, prod and staging gating those two, and `rules:`. `uv.lock` is required.
+- **no verify.json**: a whole minimal file, prod and staging gating the static and backend stages. For a uv project
+  (`uv.lock`): `uv sync --frozen`, `postgres:16-alpine` and a `<repo>_verify` database, ruff as the static stage when
+  the project uses it, pytest on the test directories as the backend stage, and `rules:`. For cargo (`Cargo.toml`):
+  `cargo fetch --locked` as `deps.setup`, `cargo fmt --all --check` and clippy as static, `CARGO_PROFILE_DEV_DEBUG=0 cargo test --workspace --locked` as backend (no debug info: with it every test binary of a large crate is gigabytes written to disk), every member of a workspace included.
+  For go (`go.mod`): `go mod download`, `go vet ./...`, `go test ./...`. Plus the yarn packages. A tree with none of
+  them gets empty stages and a `review` line asking for the project's own lint and test commands. Every whole file
+  gets `stages.simplify.paths` set to the directories that hold the sources, named in a `review` line, since they
+  bound what the simplify agent may edit and what the nightly audit reads (without it the default `src/` and
+  `frontend*/src/` stays, and a repository whose code lies elsewhere is never audited); with a verify.json already
+  there, a `review` line names the source directories no configured path covers, and another counts the source
+  files at the root.
+- **`.qgignore`**, when the protected ref has none: the patterns among `tasks/`, `docs/`, `*.md` and `.claude/` that
+  match a path, one per line, written beside verify.json (`--dry-run` only prints them).
 
-Every proposal is parsed with the verify.yml schema and its rules resolved against the profile before it is shown;
+Every proposal is parsed with the verify.json schema and its rules resolved against the profile before it is shown;
 the values to review (database name, commands, deploy policies, frontend stage, a lite command that uses a database
 placeholder) are listed as `review` lines. Then it counts the proposed rules over the whole tree and stores the
 snapshot (see *The burn-down*); `--no-baseline` skips it.
 
-`--write` writes `.claude/verify.yml` into the working tree of `--repo`, only when the file there is absent or equal
-to the protected ref's; qg never commits it. It ends with the next steps: commit to master, restart the runner if it
+It writes `.qg/verify.json` into the working tree of `--repo` (`--dry-run` only prints), only when the file there is absent or equal
+to the protected ref's; qg never commits it. It also owns the section `## Verification (qg)` of each agent-instructions file tracked at
+the root (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.github/copilot-instructions.md`, `.cursorrules`,
+`.windsurfrules`): it appends it to a file that does not name the verify file, and rewrites it where it exists, so a
+change of the note reaches a repository by running `qg init` again. The note depends on the toolchains found: where one
+test file compiles and links the whole project (Rust) and the static stage compiles it with that tool (`cargo clippy`,
+`check` or `build`), it forbids running the tool by hand at all and names `qg lite`
+and `qg verify --no-qa`; elsewhere it allows running by hand only the test files the session wrote. A file that names
+the verify file outside that section is left alone. And it links the qg skill
+(`skills/qg/SKILL.md` of this checkout: which command to use when, how to follow a run, what each outcome asks of a
+coding agent) into `~/.claude/skills/qg` when it is not there; a different `qg` entry there is left alone. It ends with the next steps: commit to master, restart the runner if it
 predates the new keys, `qg lite`, `qg rules baseline`, `rules.enforce: true`.
 
 ### Architecture rules
 
-A profile is data bundled with qg: `qg/profiles/<name>.yml` names the layers of an architecture, the imports
+A profile is data bundled with qg: `qg/profiles/<name>.json` names the layers of an architecture, the imports
 forbidden between them, banned patterns per layer and two hygiene rules, each with an id and a message naming the
 fix. `python-layered` describes a layered Python backend (components → managers → services → repositories):
 
@@ -749,16 +1066,38 @@ fix. `python-layered` describes a layered Python backend (components → manager
 - **Banned patterns**: `.model_dump()` and `.dict()` in managers and services; swallowed exceptions
   (`except Exception: pass`) and bare `except:` in every layer; `TestClient` in tests; SQLite URLs and imports
   outside tests.
-- **`new-comment`**: no new code comment in `.py`, `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs` and `.cjs` files. One-line
+- **Code quality**, outside tests unless a layer is named: `blocking-call-in-async` (`time.sleep`, `requests.*`,
+  `httpx.Client` and its module calls, `subprocess.run`/`call`/`check_*`, `urllib.request.urlopen`,
+  `socket.create_connection` inside an `async def`; a lambda, an argument of `asyncio.to_thread` or
+  `run_in_executor`, and an `async def` that holds a nested `def` are left out); `discarded-task` (an
+  `asyncio.create_task` or `ensure_future` whose result is neither assigned, returned, awaited, yielded nor passed
+  on); `unawaited-coroutine` (`asyncio.sleep`, `gather`, `wait_for`, `wait` as a bare statement);
+  `mutable-default-argument` (a `[...]`, `{...}`, `list()`, `dict()` or `set()` default); `broad-except` in
+  services and repositories (`except Exception` or `BaseException` whose handler neither re-raises nor is a bare
+  `pass`, which `swallowed-exception` counts); `global-statement` in managers, services and repositories;
+  `components-query-database` (SQLAlchemy or SQLModel `select`, `insert`, `update`, `delete` or `text` in a
+  component); `print-call` in every layer.
+- **`new-comment`**: no new code comment in `.py`, `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.rs`, `.luau`,
+  `.lua` and `.go` files. One-line
   docstrings, `# noqa`, `# type:`, `# pragma`, `# fmt:`, `# pyright:`, `# mypy:`, `# ruff:`, `# pylint:`, shebang and
   encoding lines are not comments here; a docstring of two or more lines is. In TS/JS, `//` and `/* */` count, but
   not text in strings, template literals, regex literals or JSX, tool pragmas (`eslint-disable`,
   `@ts-expect-error`, `@ts-ignore`, `prettier-ignore`, …), `/// <reference`, a shebang, or a one-line `/** … */`
-  alone above a function, method, class or exported declaration.
+  alone above a function, method, class or exported declaration. Rust, Luau/Lua and Go are read by one lexer driven
+  by the table `qg/languages.py` (line and block comments, nesting `/* */` in Rust, long brackets `--[[ ]]` and
+  `[==[ ]==]` in Lua, and the strings to skip: Rust raw strings and chars, not lifetimes; Lua long and backtick
+  strings; Go raw strings and runes). Exempt: Go directives `//go:` and `//nolint`, and Luau `--!strict`, `--!nonstrict`,
+  `--!nocheck` and `--!native`; `// SAFETY:` is a comment. Doc comments (Rust `///`, `//!`, `/** */`, `/*! */`; Luau `---`) follow the docstring rule: a run of one
+  line is free, every line of a run of two or more consecutive doc lines counts.
+- **`file-too-long`**: a file of the suffixes above longer than the profile's `max_lines` (800, or
+  `rules.max_file_lines`) that the change makes longer; the profile's `allow` and `size_allow` exempt globs.
 - **`new-markdown`**: no new `.md` file outside the allow-list: `README.md` and `CLAUDE.md` at any depth,
   `CHANGELOG.md` and `LICENSE.md` at the root, plus `markdown_allow`.
 
-A repository opts in with the top-level `rules:` of its verify.yml: `profile`, `layers` (each profile layer it has,
+`generic` is the profile of a repository without Python layers: the three hygiene rules above, with the same ids,
+messages and limits, and no layers, forbidden imports or banned patterns. Its `rules.layers` is `{}`.
+
+A repository opts in with the top-level `rules:` of its verify.json: `profile`, `layers` (each profile layer it has,
 mapped to path globs), `tests` (globs), `markdown_allow` (globs), `disable` (rule ids) and `enforce` (default
 `true`). Globs are `fnmatch`, so `*` crosses `/`. A forbidden import matches any import whose dotted module has, as
 one of its parts, the last directory (or module) the target layer's globs name: `app/services/**` stands for any
@@ -779,8 +1118,8 @@ regular files are written (a symlink or submodule entry is skipped), and a path 
 In a run, the check follows the static stage's commands: its base is the run's `--base`, else the merge-base of the
 commit with the base branch. semgrep runs in the static lane's scope, its lines go to `logs/static.log` and the
 stage's failures, and a regression fails the stage. The rules and their profile are part of the static stage's
-reuse fingerprint. `qg rules check` runs the same check by hand; `--config FILE` takes a YAML file holding only a
-`rules:` mapping instead of the protected verify.yml, to try a repository that has not opted in. Both need `semgrep`
+reuse fingerprint. `qg rules check` runs the same check by hand; `--config FILE` takes a JSON file holding only a
+`rules` mapping instead of the protected verify.json, to try a repository that has not opted in. Both need `semgrep`
 on `PATH` (the audit's pinned 1.183.0).
 
 `enforce: false` is the rollout mode: in a run the static stage still checks, logs every regression and the summary
@@ -796,7 +1135,7 @@ these snapshots.
 
 ### Mutant hunt
 
-With `mutants` in verify.yml, a passing backend stage is followed by the mutant hunt (`qg/mutants.py`, no LLM).
+With `mutants` in verify.json, a passing backend stage is followed by the mutant hunt (`qg/mutants.py`, no LLM).
 
 - **What is mutated**: for every changed Python file under `stages.simplify.paths` (no test or tooling file), the
   lines the commit adds over the merge-base get simple mutations: a comparison swapped (`==`/`!=`, `<`/`>=`,
@@ -808,28 +1147,40 @@ With `mutants` in verify.yml, a passing backend stage is followed by the mutant 
   the file's own tests saying anything). Each set of tests runs once unmutated first; a mutant is killed only by a
   `FAILED` or `ERROR` line that run did not have, so a test that already fails or flakes kills nothing. A mutant the
   tests still pass is a gap in them.
+- **Memory**: the hunt's commands run in their own systemd scopes (`qg-<run>-mutants-<n>`), so what a mutant
+  allocates never becomes the tests lane's measured peak that admission reads. A mutant may use twice what its
+  unmutated run peaked at plus 1 GiB, never more than the tests lane's `memory_max` nor the memory admission asks
+  free for a tests stage of the repository (`qg status` shows it); one that needs more is killed by its cgroup and
+  reported undecided.
 - **Output**: it only reports. The stage summary ends with "mutantes: 2 vivos de 12 (src/x.py:41 `>=` -> `<`; …)" and
   `runs/<id>/mutants.json` lists each mutant as killed, survived or undecided; the stage's status never changes. A
   changed file that does not parse is named and skipped, and a crash of the hunt becomes its note.
 
 ### Lite verification
 
-`qg lite [--repo PATH] [--ref HEAD]` is the inner loop a coding agent runs between iterations: a foreground check of
+`qg lite [--repo PATH] [--ref HEAD] [--since REF]` is the inner loop a coding agent runs between iterations: a foreground check of
 one commit. It runs only the deterministic steps, one after the other:
 
+- **what it compares**: the commit against its merge-base with the base branch; on the protected branch's own
+  first-parent line (the tip right after a merge) against the commit before it, so it checks what that merge brought
+  (a root commit fails with a message). After a fast-forward of several commits pass `--since REF` (an ancestor of
+  the commit, e.g. `ORIG_HEAD`). Changed files, affected tests, the rules ratchet base and the mutants all use that
+  one base, and the header prints `checks <base>..<sha>`, why, and the number of changed files;
 - **static**: the commands of `stages.static`, stopping at the first that fails and printing its output tail;
-- **rules**: the ratchet of the commit against its merge-base with the base branch, when verify.yml has `rules:`
+- **rules**: the ratchet of the commit against the base above, when verify.json has `rules:`
   (`path:line rule-id message` per new violation; with `enforce: false` they are shown as `info` and never fail);
 - **tests**: the affected tests of the change (`affected.backend`) narrowed to the `lite.tests` globs and run with
-  `lite.command`, when verify.yml has `lite:`; without it the line says the tests are not configured for lite;
+  `lite.command`, when verify.json has `lite:`; without it the line says the tests are not configured for lite; in a
+  repository with no `affected.backend`, the test files of `lite.test_files` that the commit changes, each passed
+  through `lite.each`;
 - **mutants**: the mutant hunt on the added lines with the same narrowed tests, after the tests passed, when
-  verify.yml has `mutants:` and `lite:`, bounded to 2 minutes; it only informs.
+  verify.json has `mutants:` and `lite:`, bounded to 2 minutes; it only informs.
 
 There is no Postgres container, no app stack, no agent and no Playwright. The commit is checked out in a detached
 worktree under `~/.local/state/qg/lite/<id>/src` with the cached Python and node dependencies (the runner's caches,
 built on a miss), and removed afterwards; uncommitted changes are never checked, and the output says so when the
-worktree has some. verify.yml is read from the protected ref. Commands run in systemd scopes like the runner's
-(`qg-lite-<id>-<lane>-<n>`) with the lane limits exactly as verify.yml configures them, and no memory wait of its
+worktree has some. verify.json is read from the protected ref. Commands run in systemd scopes like the runner's
+(`qg-lite-<id>-<lane>-<n>`) with the lane limits exactly as verify.json configures them, and no memory wait of its
 own. At most 2 lite checks run at once on the machine (the others print `waiting for a lite slot`), at nice 10 in
 the idle I/O class. Lite never takes a runner slot.
 
@@ -861,20 +1212,44 @@ many items it queued, and when the agent wrote no `summary.json`.
 **The nightly audit.** With a top-level `audit:` (`lenses: [security]`, `time_limit_minutes` 240), a nightly S0
 audits the night before the simplify agent runs, commit by commit, with no cap on cost, turns or findings. Its
 minutes are added to the simplify stage's timeout and only guard against a hung audit: reaching them, or the 30
-minutes one agent may take, fails the audit.
+minutes one agent may take, fails the audit while the security lens runs.
+
+`lenses` may name, besides `security`, the quality lenses `architecture` (layering, coupling, cohesion, OOP misuse,
+duplication), `api` (contract changes, validation, status codes, pagination, idempotent writes), `concurrency`
+(blocking IO in async paths, sessions and locks across awaits, races, tasks, unbounded fan-out, timeouts, missed
+parallelism), `performance` (N+1, unbounded queries, missing indexes, repeated work, quadratic loops, heavy work on
+the request path) and `practices` (error handling, typing, dead code, hard-wired dependencies, configuration,
+resource handling). `security` reads every reviewed file; `architecture` and `practices` read every source file
+(`.py`; `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`; and the suffixes of `qg/languages.py`: `.rs`, `.luau`, `.lua`, `.go`);
+`api`, `concurrency` and `performance` the backend ones (`.py` and that table's), never TS/JS (`LENS_SUFFIXES` in
+`qg/audit.py`). The lenses share the time limit and run one after the other, security first whatever the order
+listed. When the limit passes during a quality lens, that lens stops, and it and every lens after it count the parts
+they have left as deferred, without failing the audit; `audit.json` holds the count and the commit the audit started
+from, and the stage summary and the report name it. After a night that deferred parts the next audit starts from that
+same commit, while it is at most 7 days old (`CARRY_DAYS`), and its lenses start where the ledger stops; any other
+failure of one part in a quality lens counts as that part unfinished and the lens goes on. The simplify agent's base
+is unchanged.
 
 1. **Deterministic tools**, on the files the night adds or changes under `stages.simplify.paths` (tests and tooling
    left out): ruff `S` and `PERF` (the repository's own ruff config, extended) and semgrep with the registry packs
    `qg audit-rules` downloads into `STATE_ROOT/audit/semgrep`, both kept only on lines the diff adds; gitleaks over
-   the commits `base..sha` with `--redact`; osv-scanner over the tracked lockfiles. Their hits are leads for the
-   lens, never findings.
+   the commits `base..sha` with `--redact`; osv-scanner over the tracked lockfiles (`uv.lock`, `poetry.lock`,
+   `requirements*.txt`, `yarn.lock`, `package-lock.json`, `pnpm-lock.yaml`, `Cargo.lock`, `go.mod`). semgrep
+   reads the Python and TS/JS files only: the registry's `p/rust` and `p/golang` are not run, since most of what
+   they flag on real trees is a construct rather than a flaw (`unsafe` blocks, `std::env::args`, `temp_dir`;
+   `math/rand` imports, md5/sha1, a TLS config without `MinVersion`), and Luau has no semgrep support; the lenses
+   are those languages' cover. Their hits are leads for the lens, never findings.
 2. **Lens agents**: per lens, one confined agent per commit (merges left out, a commit of more than 25 reviewed files
    split in parts of 25, a commit with none listed in the report as without code), on Sonnet (`LENS_MODEL` in
    `qg/audit.py`), with read-only access to the checkout at the night's tip (`qg/audit_<lens>_prompt.md`). It reads
    the commit's message and diff and every file of it in full as it stands at the tip, and gets the tool hits on
    those files (the first part also those on files the commit changes outside the review, such as a lockfile). A
-   file a lens leaves unread is given to it again, up to 3 runs in all. A part still unread, or whose findings file
-   is malformed, is left out of the ledger and the lens goes on; after the last part the audit fails, naming each
+   file a lens leaves unread is given to it again, up to 3 runs in all. The security lens is also given the
+   tracked files that set a runtime policy (`git grep` at the tip for Content-Security-Policy, CORS, allowed hosts,
+   framing and cookie settings, `POLICY_NAMES` in `qg/audit.py`; markdown, tests and `.qgignore`d files left out),
+   and reads the one that applies when the commit loads, frames, posts to or redirects to an origin or sets a
+   cookie, so a resource a policy outside the commit refuses is a finding. A part still unread, or whose findings file
+   is malformed, is left out of the ledger and the lens goes on; after the last lens the audit fails, naming each
    part left unfinished and why, and the next night reads those parts again. The findings carry file, line, symbol,
    rule, severity, the evidence path and a one-line fix.
 3. **Refuter**: as each part ends, its findings deduplicated by file, rule and symbol, less those already queued or
@@ -887,6 +1262,19 @@ minutes one agent may take, fails the audit.
    `STATE_ROOT/audit/ledger/<repo>-<hash>.json` (lens, commit, part, files, run, date) and no later night reads it
    again, even when a later part, stage or the whole run fails. Since a failed night keeps its base, the next one
    starts at the first part the ledger lacks, so a normal night costs only the new commits' agents.
+
+**`.qgignore`.** A `.qgignore` at the repository root, in gitignore syntax (one pattern per line: `tasks/`,
+`docs/`, `*.md`, `.claude/`), leaves the files it matches out of the audit. Like verify.json it is read from the
+protected branch, never from the audited commit, so a commit cannot ignore its own flaw. git itself matches it
+against the files of the audited commit (`read-tree` into a temporary index, then `git ls-files --cached
+--ignored --exclude-from`, run on the repository with hooks and fsmonitor off, never in the checkout), and a
+matching file goes to no lens, to neither ruff nor semgrep, and is no unit of the ledger, so a
+commit that only touches plans or markdown costs no agent (it is listed as without code). gitleaks still reads the
+whole commit range and osv-scanner every tracked lockfile, so an ignored path hides no secret: a hit on an ignored
+file of a commit that also changes reviewed files reaches that commit's first part, as any file outside the review
+does. Without the file nothing is ignored. The stage summary names how many files it left out, the report lists
+them and `audit.json` holds them (`ignored`). It holds paths only, and only the audit honours it: neither the rules
+ratchet nor the simplify agent reads it.
 
 Each agent writes only its own fresh directory under `runs/<id>/audit/` and its file tools reach only that, the
 checkout and the directory it reads (`--add-dir` each); qg's own files there (tool hits, commit patches, claims,
@@ -931,8 +1319,8 @@ Outcomes:
   ref; qg writes no other ref, and never a branch checked out in a worktree). `state.json` keeps
   `requested_sha`/`requested_tree` and sets `sha`/`tree` to the verified commit; report.md and report.json carry
   `requested_sha`, `verified_sha` and `verified_tree`, the report says "merge `qg/simplified/<run-id>` into
-  `<branch>` (fast-forward) before deploying" and shows the S0 diff. `qg check` gates on the verified tree, so it
-  passes only after that fast-forward.
+  `<branch>` (fast-forward) before deploying" and shows the S0 diff. `qg check` gates on the verified tree, or its
+  clean merge with the branch it is merged into, so it passes only after that merge.
 - If the agent fails or times out the stage fails, every other stage is skipped, and the run is NOT READY.
 
 The deduplication of `qg verify` is by the requested tree and the stage set: a tree whose READY run found nothing to
@@ -994,7 +1382,8 @@ means the policy is satisfied; otherwise NOT READY, with the reasons in the repo
   not one retry chain, a run of an undeclared phase, a phase run on another tree, untrusted, or whose reuse does not
   stand.
 - Warnings (`report.json` key `warnings`, section "Avisos" of `report.md`, the cycle page header and `qg check`'s
-  output) never change the verdict.
+  output) never change the verdict. A phase closed with QA whose feature scenarios and Playwright test titles
+  carry no `@<prd>-<phase>-ACnn` tag is warned `No acceptance criteria`; the skill's `acceptance-criteria.md` says how a session writes them.
 
 How env and stage set interact:
 
@@ -1163,9 +1552,9 @@ Runs in the QA lane, after the tests lane has ended, only at a phase close or re
    own topics and ids; their `findings.json` are merged before judging. Several short contexts cost a fraction of
    one long one. Each is `claude -p <qg/qa_prompt.md> --model sonnet --max-turns N --max-budget-usd CAP
    --output-format json --restricted --strict-mcp-config --mcp-config=qa/mcp.json --tools=Read,Write
-   --allowedTools=mcp__playwright,Read,Write` (file upload and browser install disallowed), with cwd
-   `runs/<id>/qa`, no user or project settings, no hooks, no shell. The MCP is `npx -y @playwright/mcp@0.0.41
-   --isolated --headless --viewport-size 1280x800 --output-dir runs/<id>/evidence --allowed-origins <app, api and
+   --allowedTools=mcp__playwright,Read,Write` (file upload, drop, run-code and browser install disallowed), with cwd
+   `runs/<id>/qa`, no user or project settings, no hooks, no shell. The MCP is `npx -y @playwright/mcp@0.0.86
+   --isolated --headless --snapshot-mode none (actions return no page snapshot; `browser_find` locates, `browser_snapshot` is on demand) --viewport-size 1280x800 --output-dir runs/<id>/evidence --allowed-origins <app, api and
    surfaces>` (`--isolated`: the shared `~/.cache/ms-playwright-mcp` profile is never touched). Time limit: the
    smaller of the scaled `time_limit_minutes` and what is left of the stage timeout; SIGTERM, 30 s, SIGKILL for the
    whole process group, which also ends the browser. The agent is a tester: it records findings P0 (broken, 5xx,
@@ -1198,7 +1587,7 @@ Runs in the QA lane, after the tests lane has ended, only at a phase close or re
    are P2/P3 findings) and the walked flows to `qa.json`. A finding of an earlier attempt of the cycle that is open or
    acknowledged and is not reported again is written as `fixed` (the page says "corregido en el intento n"); an
    acknowledged P1 that is reported again keeps its acknowledgement.
-6. **P0 probe and flip** (`qg/probe.py`, prompts `qg/probe_prompt.md` and `qg/flip_prompt.md`; only when verify.yml
+6. **P0 probe and flip** (`qg/probe.py`, prompts `qg/probe_prompt.md` and `qg/flip_prompt.md`; only when verify.json
    has `probe`, D13). After the stack is stopped, every P0 carried from an earlier run with an accepted probe is
    re-run 3 times on this commit (a scratch worktree with the earlier probe file copied in): green in all 3 marks it
    `fixed` though the QA agent never saw it again; the same failing test in all 3 keeps it open whatever the agent
@@ -1232,7 +1621,7 @@ Runs in the QA lane, after the tests lane has ended, only at a phase close or re
    directory the repository's `affected.backend.command` really runs (a command that drops arguments under `tests/`
    needs its probes elsewhere, for example `src/tests/qg_probes/`), and `__pycache__` and `.pytest_cache` there must
    be gitignored, or the probe agent's next attempt is refused for the cache files pytest wrote. Then add `probe:` to
-   master's verify.yml and restart `qg-runner`. The stage summary adds
+   master's verify.json and restart `qg-runner`. The stage summary adds
    `probes: 1 rojos de 1 P0; flips: 0 en verde, 1 que contradicen tests existentes`.
 7. **P0 verifier** (`qg/verifier.py`, prompt `qg/verify_prompt.md`). After the stack is stopped, every open P0 of the
    run that no verifier has judged (the agent's, the oracles', the `W-` flow failures and the unjudged P0s carried
@@ -1271,9 +1660,8 @@ the run `error` (never `failed`), its error reading `infrastructure, not the cod
 - `StackFailure`: the QA stack was not ready after 10 minutes or exited, died while the agent ran, or the agent left
   no readable JSON result. A plain verification that ends so is queued again once, at once (no hold), with the same
   request as a retest of the failed run (`retest_of`), so the stages that passed are reused; its error ends
-  `; queued again as run <id>` and only the retry's end is announced to the coordinator inbox (see
-  `qg/notify.py`). A run that is itself a retest, resume or retry is not queued again, nor one with a newer run of
-  its line.
+  `; queued again as run <id>`. A run that is itself a retest, resume or retry is not queued again, nor one
+  with a newer run of its line.
 - `AccountFailure`: the claude CLI said the account cannot run the agent (a usage limit, with its reset time as the
   CLI prints it, or an organisation that disabled subscription access) after the one switch to another account, or
   the login is missing or too short and did not renew. Never queued again; it ends S0 and the nightly audit too, and
@@ -1322,8 +1710,9 @@ commit works on that path directly: no `git worktree add`.
   serialise, the run's QA and Playwright share it), HEAD must still be the commit and the tree clean, else the run
   gets a detached worktree.
 - `--ref` of another commit, `--simplify`, `nightly`, retest and release runs always use a detached worktree.
-- Dependencies link `node_modules` into the worktree (it must be gitignored; one already there is moved aside under
-  `runs/<id>/aside` and put back).
+- Dependencies link `node_modules` into the worktree (it must be gitignored; one already there, a symlink included, is
+  moved aside under `runs/<id>/aside` before that check and put back, at once when the check refuses the run, else at
+  teardown). A `git check-ignore` that errors stops the run with git's own message.
 - At the end HEAD and `git status` are compared with the start; a change makes the run `failed` ("el worktree cambió
   durante la verificación"), never READY. Teardown removes only what qg added and never the worktree. Gitignored
   output the stages write (caches, `test-results`) stays.

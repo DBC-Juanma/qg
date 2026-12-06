@@ -1,6 +1,6 @@
 """The simplify queue: what a simplify pass left alone and what an audit lens confirmed, kept per
-repository until the operator accepts it (the next pass fixes it) or rejects it (no pass proposes
-it again)."""
+repository until the operator accepts it (the next pass fixes it), rejects it (no pass proposes
+it again) or marks it done (fixed by hand)."""
 
 import hashlib
 import json
@@ -13,7 +13,8 @@ from qg.util import atomic_write, die, now_iso
 
 PENDING, ACCEPTED, REJECTED, DONE = "pending", "accepted", "rejected", "done"
 SIMPLIFY = "simplify"
-DECISIONS = (ACCEPTED, REJECTED)
+HAND = "hand"
+DECISIONS = (ACCEPTED, REJECTED, DONE)
 LEADING_PATH = re.compile(r"^`?([\w.-]+(?:/[\w.-]+)*\.\w+)")
 CITED = re.compile(r"\[(S-[0-9a-f]{6})\]")
 
@@ -121,14 +122,18 @@ def close(repo: str, run_id: str, changes: list[str]) -> list[str]:
 
 
 def decide(repo: str, item_id: str, status: str, why: str) -> Item:
-    """Records the operator's decision on a pending or decided item; returns it."""
+    """Records the operator's decision on a pending or decided item; returns it. Done means fixed
+    by hand: the item is closed as a pass's fix closes it, and `why` says where it was fixed."""
     items = load(repo)
     match = [item for item in items if item.id == item_id]
     if not match:
         die(f"the simplify queue of {repo} has no item {item_id!r}")
     if match[0].status == DONE:
-        die(f"{item_id} was already fixed in run {match[0].done_in}")
+        where = "by hand" if match[0].done_in == HAND else f"in run {match[0].done_in}"
+        die(f"{item_id} was already fixed {where}")
     match[0].status, match[0].why = status, why
+    if status == DONE:
+        match[0].done_in = HAND
     save(repo, items)
     return match[0]
 

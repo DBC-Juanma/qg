@@ -10,6 +10,7 @@ from pathlib import Path
 from qg.util import die
 
 TIMEOUT_EXIT = 124
+EXPENDABLE_OOM_SCORE_ADJ = 500
 DEFAULT_TIMEOUT = 120.0
 
 
@@ -188,6 +189,15 @@ def killed_by_oom(code: int, argv: list[str]) -> bool:
         timeout=JOURNAL_SECONDS,
     )
     return oom_in(journal.stdout)
+
+
+def expendable() -> list[str]:
+    """Returns the argv prefix that raises a command's oom_score_adj to EXPENDABLE_OOM_SCORE_ADJ,
+    never below this process's own: an unprivileged process may only raise it. Under memory
+    pressure earlyoom and the kernel then pick these commands before the Playwright stage's
+    browser and dev server, which keep the score they inherit."""
+    own = int(Path("/proc/self/oom_score_adj").read_text())
+    return ["choom", "-n", str(max(own, EXPENDABLE_OOM_SCORE_ADJ)), "--"]
 
 
 def scoped(run_id: str, name: str, cpu_quota: str, memory_max: str, serial: int) -> list[str]:

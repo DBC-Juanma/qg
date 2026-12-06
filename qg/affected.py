@@ -1,6 +1,6 @@
 """Affected tests: which test files a change needs, from the protected configuration's mapping.
 
-The mapping (path globs to test paths) lives in verify.yml on the protected ref, never in the
+The mapping (path globs to test paths) lives in verify.json on the protected ref, never in the
 branch, so a branch cannot choose which tests judge it. Everything here is a pure function of the
 changed paths and the configuration.
 """
@@ -32,6 +32,11 @@ def _match(name: str, globs: tuple[str, ...]) -> bool:
     return any(fnmatch.fnmatchcase(name, glob) for glob in globs)
 
 
+def touching(changed: list[str], globs: tuple[str, ...]) -> list[str]:
+    """Returns the changed paths that match one of the fnmatch `globs`, in order, once each."""
+    return [name for name in dict.fromkeys(changed) if _match(name, globs)]
+
+
 def _is_test_file(name: str) -> bool:
     """Tells whether a changed path is a Python test module under tests/."""
     path = PurePosixPath(name)
@@ -41,6 +46,34 @@ def _is_test_file(name: str) -> bool:
 def _quoted(names: list[str]) -> str:
     """Returns the names shell-quoted and space-separated."""
     return " ".join(shlex.quote(name) for name in names)
+
+
+def render(command: str, tests: list[str], each: str = "") -> str:
+    """Returns `command` with `{tests}` replaced by the test paths, shell-quoted; with `each`,
+    by that template once per test, its `{path}` and `{stem}` filled in."""
+    if not each:
+        return command.replace("{tests}", _quoted(tests))
+    parts = [
+        each.replace("{path}", shlex.quote(name)).replace(
+            "{stem}", shlex.quote(PurePosixPath(name).stem)
+        )
+        for name in tests
+    ]
+    return command.replace("{tests}", " ".join(parts))
+
+
+def _in_place(name: str, glob: str) -> bool:
+    """Tells whether `name` matches `glob` directory by directory: a `*` never crosses a `/`."""
+    parts, wanted = name.split("/"), glob.split("/")
+    return len(parts) == len(wanted) and all(
+        fnmatch.fnmatchcase(part, pattern) for part, pattern in zip(parts, wanted, strict=True)
+    )
+
+
+def changed_tests(changed: list[str], globs: tuple[str, ...]) -> list[str]:
+    """Returns the changed paths that match one of the test-file `globs` directory by directory,
+    in order, once each."""
+    return [name for name in dict.fromkeys(changed) if any(_in_place(name, glob) for glob in globs)]
 
 
 def backend(
@@ -69,7 +102,7 @@ def backend(
                 wanted.extend(entry.tests)
             if _is_test_file(name):
                 wanted.append(name)
-            elif not hits and not name.startswith(("docs/", "tasks/", ".claude/")):
+            elif not hits and not name.startswith(("docs/", "tasks/", ".claude/", ".qg/")):
                 unmapped.append(name)
         if unmapped:
             notes.append(f"{len(unmapped)} changed path(s) map to no tests; only core covers them")
@@ -84,7 +117,7 @@ def backend(
     ]
     if not tests:
         problems.append(NONE_SELECTED)
-    commands = [spec.command.replace("{tests}", _quoted(tests))] if tests else []
+    commands = [render(spec.command, tests)] if tests else []
     return Selection(tests, commands, notes, problems)
 
 

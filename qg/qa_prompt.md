@@ -14,6 +14,9 @@ Rules:
 - Walk the charter the way a person would: sign in with the listed accounts, click, type, read what the screen
   says, follow the feature's flows and the critical journeys. Do each at 1280 px and at 390 px wide (use the
   browser resize tool), and in every UI language the product offers (en, es, vi) where the charter says so.
+- Actions return no page snapshot. Locate an element with `browser_find` and read a value with `browser_evaluate`
+  returning only the text you need; call `browser_snapshot` only when `browser_find` cannot answer, never after every
+  step.
 - Judge what you see: wrong data, broken or dead-end screens, errors, misleading or untranslated text, needless
   steps, layout that breaks at 390 px. When the product's assistant answers, read the answer critically.
 - The feature plan and its decisions (lines marked "decisión del operador", "decisión", "decision" or "operator

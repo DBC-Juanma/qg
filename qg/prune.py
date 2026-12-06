@@ -63,7 +63,9 @@ class Facts:
     ended: datetime
     settled: bool = True
     unverified_p0: bool = False
+    tree: str = ""
     blocking: bool = False
+    tree_recent: bool = False
     lent: bool = False
     cycle_live: bool = False
     cycle_open: bool = False
@@ -72,8 +74,12 @@ class Facts:
 
 
 def _protected_from_drop(f: Facts) -> bool:
-    """Tells whether the run's directory must outlive the drop age."""
-    return f.ready_kept or f.blocking or f.lent or f.cycle_open or f.cycle_live
+    """Tells whether the run's directory must outlive the drop age.
+
+    An open blocking finding protects while a run of the run's tree is unfinished or within the
+    drop age; `decide` also never drops such a run while another run of its tree stays.
+    """
+    return f.ready_kept or (f.blocking and f.tree_recent) or f.lent or f.cycle_open or f.cycle_live
 
 
 def decide(facts: list[Facts], now: datetime, pressure: bool = False) -> dict[str, str]:
@@ -84,7 +90,8 @@ def decide(facts: list[Facts], now: datetime, pressure: bool = False) -> dict[st
     A failed, cancelled, interrupted or errored run keeps everything for a week (it may be resumed)
     unless the disk is short. A run whose evidence a command can still read (open findings, a QA
     another run reuses, the newest QA of a cycle, an open cycle within the resume window) loses
-    only its bulk.
+    only its bulk. An open cycle no run has joined for the drop age protects nothing. A run with
+    an open blocking finding is dropped only when every run of its tree is dropped with it.
     """
     latest: dict[tuple[str, str], str] = {}
     for f in facts:
@@ -114,6 +121,10 @@ def decide(facts: list[Facts], now: datetime, pressure: bool = False) -> dict[st
             plan[f.id] = BULK
         else:
             plan[f.id] = HEAVY
+    standing = {(f.repo, f.tree) for f in facts if plan[f.id] != DROP}
+    for f in facts:
+        if plan[f.id] == DROP and f.blocking and (f.repo, f.tree) in standing:
+            plan[f.id] = BULK
     return plan
 
 
@@ -126,6 +137,26 @@ def _cycle_open(cycle: cycles.Cycle) -> bool:
         if paths.findings_file(run_id).exists():
             return any(report.blocking(item) for item in report.load_findings(run_id))
     return False
+
+
+def _open_cycles(found: list[cycles.Cycle], now: datetime) -> set[str]:
+    """Returns the ids of the open cycles a run joined within the drop age; older ones are dead."""
+    alive = now - timedelta(days=DROP_AFTER_DAYS)
+    return {
+        cycle.id
+        for cycle in found
+        if parse_iso(cycle.updated or cycle.created) >= alive and _cycle_open(cycle)
+    }
+
+
+def _recent_trees(runs: list[RunState], now: datetime) -> set[tuple[str, str]]:
+    """Returns the (repo, tree) of every unfinished run or run within the drop age."""
+    alive = now - timedelta(days=DROP_AFTER_DAYS)
+    return {
+        (run.repo, run.tree)
+        for run in runs
+        if run.status not in queue.FINISHED or parse_iso(run.ended or run.created) >= alive
+    }
 
 
 def _holding(runs: list[RunState]) -> set[str]:
@@ -201,11 +232,11 @@ def gather(now: datetime) -> list[Facts]:
     live_cycles = {r.cycle for r in runs if r.id in live and r.cycle}
     holding = _holding(finished)
     ready_kept = _ready_kept(finished, now)
-    open_cycles: set[str] = set()
+    recent = _recent_trees(runs, now)
+    all_cycles = cycles.list_all()
+    open_cycles = _open_cycles(all_cycles, now)
     newest_qa: set[str] = set()
-    for cycle in cycles.list_all():
-        if _cycle_open(cycle):
-            open_cycles.add(cycle.id)
+    for cycle in all_cycles:
         with_qa = [r for r in cycle.runs if paths.qa_file(r).is_file()]
         if with_qa:
             newest_qa.add(with_qa[-1])
@@ -221,7 +252,9 @@ def gather(now: datetime) -> list[Facts]:
                 ended=parse_iso(run.ended or run.created),
                 settled=not run.sandbox_created or run.torn_down,
                 unverified_p0=any(report.unverified(item) for item in blocking),
+                tree=run.tree,
                 blocking=run.id in holding or bool(blocking),
+                tree_recent=(run.repo, run.tree) in recent,
                 lent=run.id in lent,
                 cycle_live=run.cycle in live_cycles,
                 cycle_open=run.cycle in open_cycles,
@@ -345,7 +378,7 @@ def stale_caches() -> list[tuple[Path, int]]:
 def make_plan(now: datetime, pressure: bool = False, docker: bool = True) -> Plan:
     """Decides what to remove now."""
     plan = Plan()
-    with queue.locked():
+    with queue.locked(), queue.snapshot():
         decided = decide(gather(now), now, pressure)
         known = {run.id: run for run in queue.list_runs()}
     for run_id, action in decided.items():

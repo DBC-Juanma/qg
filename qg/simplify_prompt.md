@@ -42,7 +42,7 @@ Rules for fixing:
 - Edit only files that the diff above changed, or that an accepted queue item below names, and that live under:
   {paths}. Qg refuses and fails the whole stage
   when you change any other file, create a new file, create a symlink or change a file mode, so do not try.
-- Never touch tests, fixtures, snapshots, e2e specs, `conftest.py`, lint registries or allowlists, `.claude/`,
+- Never touch tests, fixtures, snapshots, e2e specs, `conftest.py`, lint registries or allowlists, `.claude/`, `.qg/`,
   `.github/`, scripts, build or CI configuration, lockfiles or generated files: they are refused in code and a
   refusal fails the run. Never delete, skip or loosen a test or an assertion.
 - You have no shell: you cannot run tests or git. Later stages run the whole suite on your result, so keep every

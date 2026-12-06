@@ -28,8 +28,12 @@ OVERRIDES = STATE_ROOT / "overrides.log"
 SHADOW = STATE_ROOT / "shadow.jsonl"
 SHADOW_PENDING = STATE_ROOT / "shadow-pending.jsonl"
 DEPLOYED = STATE_ROOT / "deployed.json"
+DEPLOYS = STATE_ROOT / "deploys.jsonl"
+ESCAPES = STATE_ROOT / "escapes.jsonl"
 BOARD = STATE_ROOT / "board.html"
 SETTINGS = STATE_ROOT / "settings.json"
+PENDING = STATE_ROOT / "pending-releases.json"
+PENDING_PLANS = STATE_ROOT / "pending-plans"
 PORT_RANGE = range(21000, 22000)
 SERVICE_UNIT = "qg-runner.service"
 USER_UNIT_DIR = Path.home() / ".config" / "systemd" / "user"
@@ -63,6 +67,11 @@ def logs_dir(run_id: str) -> Path:
 def src_dir(run_id: str) -> Path:
     """Returns the path of the run's detached worktree."""
     return run_dir(run_id) / "src"
+
+
+def mutants_src(run_id: str) -> Path:
+    """Returns the path of the detached scratch worktree of the run's mutant hunt."""
+    return run_dir(run_id) / "mutants" / "src"
 
 
 def report_md(run_id: str) -> Path:

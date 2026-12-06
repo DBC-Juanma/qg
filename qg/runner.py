@@ -16,7 +16,6 @@ from qg import (
     config,
     cycles,
     executor,
-    notify,
     paths,
     proc,
     prune,
@@ -111,7 +110,6 @@ def _isolated(run_id: str, action: Callable[[], None]) -> None:
         message = f"runner failed: {exc!r}"
         try:
             queue.update(run_id, lambda state: _mark_error(state, message))
-            notify.finished(run_id)
         except Exception:
             traceback.print_exc()
 
@@ -332,8 +330,11 @@ def janitor(children: Children) -> None:
     _guarded("retention", retention)
 
 
-def serve() -> int:
-    """Runs the daemon loop until SIGTERM or SIGINT; executes nothing while qg is not enabled."""
+def serve(start_pending: Callable[[], None]) -> int:
+    """Runs the daemon loop until SIGTERM or SIGINT; executes nothing while qg is not enabled.
+
+    `start_pending` starts the waiting release requests of repositories that went idle.
+    """
     stop = threading.Event()
 
     def request_stop(signum: int, frame: FrameType | None) -> None:
@@ -352,6 +353,7 @@ def serve() -> int:
             _guarded("janitor", lambda: janitor(children))
             next_janitor = time.monotonic() + JANITOR_SECONDS
         if paths.is_enabled():
+            _guarded("pending releases", start_pending)
             _guarded("start", lambda: start_next(children))
         stop.wait(TICK_SECONDS)
     return 0

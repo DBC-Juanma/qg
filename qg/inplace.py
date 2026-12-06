@@ -119,21 +119,51 @@ def load(run_id: str) -> Record | None:
     return Record(**json.loads(file.read_text())) if file.exists() else None
 
 
+def _set_aside(record: Record, run_id: str, target: Path, relative: str) -> None:
+    """Moves `target` to the run's aside directory under `relative` and records the move."""
+    aside = paths.run_dir(run_id) / "aside" / relative
+    aside.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(target, aside)
+    record.moved[str(target)] = str(aside)
+    save(run_id, record)
+
+
+def _put_back(record: Record, run_id: str, target: Path) -> None:
+    """Moves `target` back from the run's aside directory and drops the move from the record."""
+    shutil.move(record.moved[str(target)], target)
+    del record.moved[str(target)]
+    save(run_id, record)
+
+
+def _ignore_refusal(worktree: str, relative: str) -> str | None:
+    """Returns why the directory `relative` may not be linked into `worktree`, None when ignored."""
+    done = _git(worktree, "check-ignore", "-q", f"{relative}/")
+    if done.returncode == 0:
+        return None
+    if done.returncode == 1:
+        return f"{relative} is not gitignored: qg cannot work in place on {worktree}"
+    return (
+        f"git check-ignore {relative}/ exited {done.returncode} in {worktree}: "
+        f"{done.stderr.strip()}"
+    )
+
+
 def link_node_modules(record: Record, run_id: str, package_dir: Path, cached: Path) -> None:
     """Hard-links the cached node_modules into the worktree, moving the user's own aside.
 
-    The path must be gitignored, or the tree would read as changed.
+    The path must be gitignored, or the tree would read as changed. The user's own entry, a
+    symlink included, is moved aside before that check and put back when the check refuses.
     """
     target = package_dir / "node_modules"
     relative = os.path.relpath(target, record.worktree)
-    if _git(record.worktree, "check-ignore", "-q", f"{relative}/").returncode != 0:
-        die(f"{relative} is not gitignored: qg cannot work in place on {record.worktree}")
-    if target.exists() or target.is_symlink():
-        aside = paths.run_dir(run_id) / "aside" / relative
-        aside.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(target, aside)
-        record.moved[str(target)] = str(aside)
-        save(run_id, record)
+    own = target.exists() or target.is_symlink()
+    if own:
+        _set_aside(record, run_id, target, relative)
+    refusal = _ignore_refusal(record.worktree, relative)
+    if refusal is not None:
+        if own:
+            _put_back(record, run_id, target)
+        die(refusal)
     done = proc.run(["cp", "-al", str(cached), str(target)], timeout=600)
     if done.returncode != 0:
         die(f"linking node_modules of {package_dir}: {done.stderr.strip()}")
@@ -160,7 +190,7 @@ def cleanup(run_id: str) -> bool:
         shutil.rmtree(link, ignore_errors=True)
     left = [link for link in record.linked if Path(link).exists()]
     for original, aside in record.moved.items():
-        if Path(aside).exists() and not Path(original).exists():
+        if os.path.lexists(aside) and not os.path.lexists(original):
             shutil.move(aside, original)
     if not left:
         record.linked, record.moved = [], {}

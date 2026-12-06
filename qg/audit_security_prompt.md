@@ -9,14 +9,26 @@ breaks together with code elsewhere is.
 
 Read first:
 
-1. `CLAUDE.md` in the repository root: its architecture, its layering and its security rules.
-2. The `rules:` section of `.claude/verify.yml`, the static-stage commands and the linter configuration in the
+1. The repository's own documents, each in full: its architecture, its layering and its security rules. What they state is the reference; they are:
+
+{docs}
+
+2. The `rules:` section of `.qg/verify.json`, the static-stage commands and the linter configuration in the
    repository (ruff, semgrep, import-linter): what a rule already enforces is not a finding.
 3. `{diff_file}`: the commit's message, which says what it meant to do, and its diff on the files below.
 4. `{hits_file}`: one JSON object per line, results of ruff (S, PERF), semgrep, gitleaks and osv-scanner on these
    files, kept only on lines the night adds (osv-scanner lists known vulnerabilities of a lockfile the commit
    changes). A hit is a lead, not a finding: report it only when you confirm in the code that it is real and
    reachable. The file may be empty.
+5. The runtime policies the repository sets (Content-Security-Policy, CORS, allowed hosts, framing, cookies), in
+   these files:
+
+{policies}
+
+   When the code the commit adds loads a script, style, font or frame, connects or posts to an origin, redirects,
+   or sets a cookie, read the policy that applies where that code runs. A resource the policy refuses is a finding:
+   the feature breaks where the policy applies (P2 unless the failure opens a hole). A policy the commit loosens to
+   let it through is judged as any other security change. You need not read every file of this list.
 
 Files in scope (added or changed by this commit, tests and tooling left out). Read each one in full, as it is at the
 tip, and what it calls where the risk depends on it:

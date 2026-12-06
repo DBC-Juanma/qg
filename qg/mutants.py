@@ -1,6 +1,11 @@
 """The mutant hunt: after the backend stage passed, small mutations of the Python lines the change
 adds are run against the tests that cover each file; a mutant they do not catch is a gap in those
 tests. It only reports, in the stage summary and runs/<id>/mutants.json; it never fails a stage.
+
+Its commands run in their own systemd scopes, named `mutants`, so what a mutant allocates is not
+the tests lane's measured peak. A mutant gets the memory its unmutated run peaked at times
+HEADROOM plus MARGIN_BYTES, never above the tests lane's limit nor above what admission asks free
+for a tests stage of the repository; one that needs more is undecided.
 """
 
 import ast
@@ -10,12 +15,15 @@ import time
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
-from qg import affected, git, simplify, stages
-from qg.config import Affected, Config
+from qg import admission, affected, git, peaks, simplify, stages
+from qg.config import Affected, Config, memory_bytes
 from qg.probe import ProbeFailure, scratch
 from qg.sandbox import Sandbox
 from qg.util import atomic_write
 
+SCOPE = "mutants"
+HEADROOM = 2
+MARGIN_BYTES = 1 << 30
 SWAPS: dict[type, type] = {
     ast.Eq: ast.NotEq,
     ast.NotEq: ast.Eq,
@@ -168,15 +176,15 @@ def _candidates(
     box: Sandbox, cfg: Config
 ) -> tuple[dict[str, list[Site]], dict[str, tuple[str, ...]], list[str]]:
     """Returns the mutation sites of every changed Python product file of the run's commit, the
-    commands of the tests verify.yml's map gives each, and the files it set aside, with why: one
+    commands of the tests verify.json's map gives each, and the files it set aside, with why: one
     it could not parse or one the map gives no test."""
     assert cfg.affected.backend is not None
     mapped = replace(cfg.affected, backend=replace(cfg.affected.backend, always=()))
-    base = git.out(box.repo, "merge-base", box.sha, git.base_ref(box.repo))
+    base = box.base or git.out(box.repo, "merge-base", box.sha, git.base_ref(box.repo))
     found = {}
     covering = {}
     skipped = []
-    for name in git.changed_files(box.repo, box.sha):
+    for name in git.change_paths(box.repo, box.base, box.sha):
         source = box.src / name
         if (
             not name.endswith(".py")
@@ -199,21 +207,40 @@ def _candidates(
     return found, covering, skipped
 
 
+def cap(peak: int, lane_limit: str, reserved: int) -> str:
+    """Returns the MemoryMax of a mutant whose unmutated run peaked at `peak` bytes: the peak times
+    HEADROOM plus MARGIN_BYTES, never above `lane_limit` nor the `reserved` bytes admission asks."""
+    wanted = min(peak * HEADROOM + MARGIN_BYTES, reserved)
+    limit = memory_bytes(lane_limit)
+    return str(wanted if limit is None else min(wanted, limit))
+
+
 def _tests(
-    box: Sandbox, cfg: Config, src: Path, commands: tuple[str, ...], deadline: float, log: Path
-) -> set[str] | None:
-    """Runs `commands` in `src` within `deadline`; returns the FAILED and ERROR lines, None when
-    they did not finish."""
+    box: Sandbox,
+    cfg: Config,
+    src: Path,
+    commands: tuple[str, ...],
+    deadline: float,
+    log: Path,
+    memory: str,
+) -> tuple[set[str] | None, int]:
+    """Runs `commands` in `src` within `deadline`, in a scope limited to `memory`; returns the
+    FAILED and ERROR lines, None when they did not finish or ran out of memory, and the bytes the
+    scope peaked at."""
     minutes = int((deadline - time.monotonic()) // 60)
     if minutes < 1:
-        return None
+        return None, 0
     limit = min(cfg.timeouts["backend"], minutes)
-    ran = stages.run_commands(
-        replace(box, src=src), cfg, "backend", commands, [], [], log, limit=limit
-    )
-    if ran.summary.startswith("timed") or (ran.status != "passed" and not ran.failures):
-        return None
-    return set(ran.failures)
+    cpu, _ = box.limits["tests"]
+    lane = replace(box, src=src, limits={**box.limits, SCOPE: (cpu, memory)})
+    with peaks.measured(box.run_id, SCOPE) as seen:
+        ran = stages.run_commands(
+            lane, cfg, "backend", commands, [], [], log, limit=limit, scope=SCOPE
+        )
+    unfinished = ran.summary.startswith("timed") or "out of memory" in ran.summary
+    if unfinished or (ran.status != "passed" and not ran.failures):
+        return None, seen[0]
+    return set(ran.failures), seen[0]
 
 
 def _covering(mapped: Affected, src: Path, name: str) -> tuple[str, ...] | None:
@@ -234,15 +261,16 @@ def _try(
     before: set[str],
     deadline: float,
     log: Path,
+    memory: str,
 ) -> str:
-    """Runs `commands` in `src` with the mutant `site` of `name`; returns the outcome: killed only
-    by a failure the unmutated run `before` does not have."""
+    """Runs `commands` in `src` with the mutant `site` of `name`, limited to `memory`; returns the
+    outcome: killed only by a failure the unmutated run `before` does not have."""
     target = src / name
     original = target.read_text()
     target.write_text(mutate(original, site))
     shutil.rmtree(target.parent / "__pycache__", ignore_errors=True)
     try:
-        after = _tests(box, cfg, src, commands, deadline, log)
+        after, _ = _tests(box, cfg, src, commands, deadline, log, memory)
     finally:
         target.write_text(original)
         shutil.rmtree(target.parent / "__pycache__", ignore_errors=True)
@@ -253,7 +281,7 @@ def _try(
 
 def hunt(box: Sandbox, cfg: Config) -> str:
     """Runs the mutant hunt of the run's commit on a scratch worktree; returns the note for the
-    backend stage's summary, empty when verify.yml configures no hunt or nothing changed."""
+    backend stage's summary, empty when verify.json configures no hunt or nothing changed."""
     if cfg.mutants is None:
         return ""
     deadline = time.monotonic() + cfg.mutants.time_limit_minutes * 60
@@ -266,20 +294,25 @@ def hunt(box: Sandbox, cfg: Config) -> str:
     shutil.rmtree(home, ignore_errors=True)
     home.mkdir(parents=True)
     tried: list[Mutant] = []
-    baselines: dict[tuple[str, ...], set[str] | None] = {}
+    baselines: dict[tuple[str, ...], tuple[set[str] | None, int]] = {}
+    lane_limit = box.limits["tests"][1]
+    reserved = admission.lane_need(box.repo, "tests", lane_limit).bytes
     try:
         with scratch(box.repo, box.sha, home / "src") as src:
             for number, (name, site) in enumerate(chosen, start=1):
                 commands = covering[name]
                 if commands not in baselines:
                     unmutated = home / f"baseline-{len(baselines) + 1}.log"
-                    baselines[commands] = _tests(box, cfg, src, commands, deadline, unmutated)
-                before = baselines[commands]
+                    baselines[commands] = _tests(
+                        box, cfg, src, commands, deadline, unmutated, lane_limit
+                    )
+                before, peak = baselines[commands]
                 log = home / f"mutant-{number}.log"
+                memory = cap(peak, lane_limit, reserved)
                 outcome = (
                     "undecided"
                     if before is None
-                    else _try(box, cfg, src, name, site, commands, before, deadline, log)
+                    else _try(box, cfg, src, name, site, commands, before, deadline, log, memory)
                 )
                 tried.append(Mutant(name, site.line, site.mutation, outcome))
     except ProbeFailure as exc:

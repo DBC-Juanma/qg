@@ -12,7 +12,7 @@ from qg.util import now_iso
 
 PHASE_ID = re.compile(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*:[A-Za-z0-9]+(?:\.[0-9]+)*")
 FAIL_FAST = re.compile(r"release \S+: shared stage (\S+) failed")
-SHARED = ("static", "backend", "frontend", "playwright")
+SHARED = ("static", "backend", "frontend", "playwright", "battery")
 REASON_CHARS = 140
 NO_CHANGE_FLOW = "plan:no user-facing change"
 PLAN_PREFIX = "plan:"

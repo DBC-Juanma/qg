@@ -8,7 +8,6 @@ never merged: its patch is attached to the finding.
 
 import json
 import re
-import shlex
 import shutil
 import time
 from collections.abc import Callable, Iterator
@@ -88,7 +87,7 @@ def variant_path(path: str) -> str:
 def _command(cfg: Config, path: str) -> str:
     """Returns the command that runs the probe at `path`: affected.backend's, on that file only."""
     assert cfg.affected.backend is not None
-    return cfg.affected.backend.command.replace("{tests}", shlex.quote(path))
+    return affected.render(cfg.affected.backend.command, [path])
 
 
 def _run(box: Sandbox, cfg: Config, src: Path, path: str, log: Path) -> stages.StageResult:
@@ -619,7 +618,7 @@ def reproduce(
     is red, the flip that turns it green, within the probe's cost cap per agent and `deadline`
     (a time.monotonic() value)."""
     if cfg.probe is None or cfg.affected.backend is None:
-        return Reproduction(NO_PROBE, "verify.yml configures no probe", box.run_id, when=now_iso())
+        return Reproduction(NO_PROBE, "verify.json configures no probe", box.run_id, when=now_iso())
     path = probe_path(cfg.probe, finding.id)
     home = paths.probe_dir(box.run_id, finding.id)
     card = home / "card"
@@ -673,7 +672,7 @@ def probe_run(box: Sandbox, cfg: Config, plan: str, deadline: float) -> str:
     """Probes every open P0 of the run that has none, up to the configured count, by `deadline`.
 
     Saves each finding's Reproduction as soon as it is known. Returns the note for the QA stage's
-    summary, empty when verify.yml configures no probe or there is no P0 to probe.
+    summary, empty when verify.json configures no probe or there is no P0 to probe.
     """
     if cfg.probe is None:
         return ""

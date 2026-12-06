@@ -9,6 +9,7 @@ from pathlib import Path
 from qg.util import die
 
 HUNK = re.compile(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
+OLD_HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+", re.MULTILINE)
 OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 BASE_CANDIDATES = ("master", "origin/master", "main", "origin/main")
@@ -188,12 +189,14 @@ def tree_entries(repo: str, sha: str) -> list[tuple[str, str, str]]:
     return found
 
 
-def raw_changes(repo: str, base: str, head: str) -> list[tuple[str, str, str, str, str, str, str]]:
+def raw_changes(
+    repo: str, base: str, head: str, kinds: str = "AMR"
+) -> list[tuple[str, str, str, str, str, str, str]]:
     """Returns (status, old mode, old id, new mode, new id, old path, new path) of each file
-    `base..head` adds, modifies or renames, from `git diff --raw -z`; old path is empty but for
-    a rename."""
+    `base..head` changes with a status in `kinds`, from `git diff --raw -z`; old path is empty
+    but for a rename, and new path is the deleted path for a deletion."""
     fields = _z_fields(
-        repo, "diff", "--raw", "-z", "--no-abbrev", "-M", "--diff-filter=AMR", base, head
+        repo, "diff", "--raw", "-z", "--no-abbrev", "-M", f"--diff-filter={kinds}", base, head
     )
     found = []
     index = 0
@@ -232,6 +235,28 @@ def changed_files(repo: str, sha: str) -> list[str]:
     base = out(repo, "merge-base", sha, base_ref(repo))
     names = out(repo, "diff", "--name-only", f"{base}..{sha}")
     return names.splitlines() if names else []
+
+
+def lite_base(repo: str, sha: str, since: str = "") -> tuple[str, str]:
+    """Returns the commit `qg lite` measures `sha` from and how it was chosen.
+
+    `since` when given (it must be an ancestor of `sha`); the previous first-parent commit when
+    `sha` is on the protected branch's first-parent line; else the merge-base with the base branch.
+    """
+    if since:
+        older = resolve_commit(repo, since)
+        if not is_ancestor(repo, older, sha):
+            die(f"--since {since} is not an ancestor of {sha[:12]}")
+        return older, f"--since {since}"
+    protected = base_ref(repo)
+    if is_ancestor(repo, sha, protected) and sha in out(
+        repo, "rev-list", "--first-parent", protected
+    ).splitlines():
+        parents = parents_of(repo, sha)
+        if not parents:
+            die(f"{sha[:12]} is the root commit of {protected}: nothing before it to compare with")
+        return parents[0], f"the commit before it on {protected}"
+    return merge_base(repo, sha, protected), f"its merge-base with {protected}"
 
 
 def log_between(repo: str, older: str, newer: str, limit: int) -> list[str] | None:
@@ -288,9 +313,36 @@ def paths_between(repo: str, base: str, sha: str, only: str | None = None) -> li
     return out(repo, "diff", "--name-only", "--no-renames", *flags, f"{base}..{sha}").splitlines()
 
 
+def grep_files(repo: str, sha: str, pattern: str, *pathspecs: str) -> list[str]:
+    """Returns the text files of `sha` whose content matches the extended regex `pattern`,
+    ignoring case, within `pathspecs`."""
+    result = _git(repo, "grep", "-l", "-I", "-i", "-E", pattern, sha, "--", *pathspecs)
+    if result.returncode not in (0, 1):
+        die(f"git grep failed in {repo}: {result.stderr.strip()}")
+    return [line.split(":", 1)[1] for line in result.stdout.splitlines()]
+
+
 def is_ancestor(repo: str, older: str, newer: str) -> bool:
     """Tells whether commit `older` is `newer` or one of its ancestors."""
     return _git(repo, "merge-base", "--is-ancestor", older, newer).returncode == 0
+
+
+def merge_base(repo: str, one: str, other: str) -> str:
+    """Returns the best common ancestor of commits `one` and `other`."""
+    return out(repo, "merge-base", one, other)
+
+
+def parents_of(repo: str, sha: str) -> list[str]:
+    """Returns the parents of commit `sha`, first parent first; empty for a root commit."""
+    return out(repo, "rev-list", "--parents", "-n", "1", sha).split()[1:]
+
+
+def merged_tree(repo: str, ours: str, theirs: str) -> str | None:
+    """Returns the tree git's automatic merge of `ours` and `theirs` writes, or None when the
+    merge conflicts or git fails."""
+    result = _git(repo, "merge-tree", "--write-tree", ours, theirs)
+    tree = result.stdout.split("\n", 1)[0].strip()
+    return tree if result.returncode == 0 and OID.fullmatch(tree) else None
 
 
 def change_paths(repo: str, base: str, sha: str) -> list[str]:
@@ -342,5 +394,14 @@ def added_lines(diff: str) -> set[int]:
     """Returns the line numbers a unified diff with no context adds or changes on its new side."""
     lines: set[int] = set()
     for start, count in HUNK.findall(diff):
+        lines.update(range(int(start), int(start) + int(count or 1)))
+    return lines
+
+
+def removed_lines(diff: str) -> set[int]:
+    """Returns the line numbers a unified diff with no context removes or changes on its old
+    side."""
+    lines: set[int] = set()
+    for start, count in OLD_HUNK.findall(diff):
         lines.update(range(int(start), int(start) + int(count or 1)))
     return lines

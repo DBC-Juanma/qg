@@ -11,11 +11,12 @@ from types import FrameType
 
 from qg import (
     admission,
+    checkers,
     config,
+    dependency,
     git,
     inplace,
     mutants,
-    notify,
     ownership,
     paths,
     peaks,
@@ -30,6 +31,8 @@ from qg import (
     rules,
     sandbox,
     simplify,
+    spec,
+    stack,
     stages,
     topics,
     verifier,
@@ -37,7 +40,7 @@ from qg import (
 from qg.config import Config
 from qg.queue import Request, RunState, StageState
 from qg.stages import StageResult
-from qg.util import now_iso
+from qg.util import fill, now_iso
 
 
 def _terminate(signum: int, frame: FrameType | None) -> None:
@@ -86,6 +89,9 @@ def _end(
             stage.specs = result.specs
             stage.flows = result.flows
             stage.flakes = result.flakes
+        if state.cancel_requested and status == "failed":
+            stage.status = "cancelled"
+            stage.summary = "cancelled by the operator"
 
     _fail_fast(queue.update(run_id, apply), name)
 
@@ -270,10 +276,26 @@ def _qa_stage(ctx: Ctx) -> None:
     said = verifier.verify_run(
         ctx.run_id, ctx.box.src, plan, lambda argv: ctx.box.wrap("qa_agent", argv)
     )
-    notes = [note for note in (probed, said) if note]
+    notes = [note for note in (probed, said, _spec_note(ctx)) if note]
     if notes:
         outcome = replace(outcome, summary="; ".join([outcome.summary, *notes]))
     _end_qa(ctx.run_id, outcome, wanted)
+
+
+def _spec_note(ctx: Ctx) -> str:
+    """Returns the spec review's note on a phase run with a base; empty on any other run. The
+    review only informs, so a crash of it becomes the note and never the stage's verdict."""
+    request = ctx.request
+    if request.mode != "verify" or not request.base or not (request.prd and request.phase):
+        return ""
+    try:
+        found = spec.for_run(ctx.run_id)
+    except proc.Cancelled:
+        raise
+    except (Exception, SystemExit) as exc:
+        return f"spec review: could not run ({type(exc).__name__}: {exc})"
+    trouble = f", {'; '.join(found.problems)}" if found.problems else ""
+    return f"spec review: {len(found.findings)} finding(s), report only{trouble}"
 
 
 def _command_stage(ctx: Ctx, name: str) -> None:
@@ -321,6 +343,13 @@ def _run_command_stage(
     if name == "static" and ctx.cfg.rules is not None:
         seconds = ctx.cfg.timeouts["static"] * 60
         result = rules.in_stage(ctx.box, ctx.cfg.rules, ctx.request.base, seconds, result)
+        sizes = rules.size_report(ctx.box.repo, ctx.cfg.rules, ctx.box.sha) if ctx.nightly else None
+        if sizes:
+            with (paths.logs_dir(ctx.run_id) / "static.log").open("a") as log:
+                log.write(f"{sizes}\n")
+            result = replace(result, summary=f"{result.summary}; {sizes}")
+    if name == "static":
+        result = _weakened(ctx, result)
     hunt = name == "playwright" and ctx.request.mode == "release" and ctx.request.stress == 1
     if hunt and result.status == "failed" and result.failures:
         result = stages.flake_hunt(ctx.box, ctx.cfg, result)
@@ -328,6 +357,94 @@ def _run_command_stage(
         note = _mutant_note(ctx)
         result = replace(result, summary=f"{result.summary}; {note}") if note else result
     _end(ctx.run_id, name, result.status, result.summary, result, wanted)
+
+
+def _weakened(ctx: Ctx, result: StageResult) -> StageResult:
+    """Lists, logs and keeps for the report how the change weakens a checker; it never fails the
+    stage (tasks/todo.md 2a')."""
+    base = rules.stage_base(ctx.box.repo, ctx.request.base, ctx.box.sha)
+    items = checkers.listed(ctx.box.repo, base, ctx.box.sha)
+    checkers.write(paths.run_dir(ctx.run_id), items)
+    if not items:
+        return result
+    note = f"{len(items)} checker weakening(s) listed (advisory)"
+    with (paths.logs_dir(ctx.run_id) / "static.log").open("a") as log:
+        log.write("".join(f"{line}\n" for line in [*map(str, items), note]))
+    return replace(result, summary=f"{result.summary}; {note}")
+
+
+def _battery_stage(ctx: Ctx) -> None:
+    """Runs the LLM battery on the tests lane's stack, booted with the qa boot, when the change
+    touches the agent; a change that does not passes the stage unrun. A run with no base and no
+    branch diff cannot tell, so the battery runs. A battery `gate` judges the labels, told
+    whether the asked commit is the protected ref's tip."""
+    cfg, box, battery = ctx.cfg, ctx.box, ctx.cfg.battery
+    assert battery is not None and cfg.qa is not None
+    changed = ctx.changed if ctx.changed or ctx.request.base else None
+    if not stages.battery_paths(battery, changed):
+        _end(ctx.run_id, "battery", "passed", stages.BATTERY_SKIPPED, None)
+        return
+    admission.wait_for_memory(ctx.run_id, "battery", _limit(ctx, "battery"))
+    sandbox.hold_services(ctx.run_id, cfg.services)
+    _begin(ctx.run_id, "battery")
+    logs = paths.logs_dir(ctx.run_id)
+    secrets = qa.read_secrets(cfg.qa.secrets_env_file, cfg.qa.secrets_keys)
+    stack_log = logs / "battery-stack.log"
+    passed = False
+    try:
+        try:
+            result = _battery_round(ctx, changed, secrets, stack_log)
+        except dependency.DependencyFailure as exc:
+            dependency.save_logs(box, cfg, logs, "-before-restart")
+            if not dependency.restart(box, exc.failed, stack_log, _limit(ctx, "battery")):
+                raise
+            result = _battery_round(ctx, changed, secrets, stack_log)
+        passed = result.status == "passed"
+    finally:
+        if not passed:
+            dependency.save_logs(box, cfg, logs)
+    _end(ctx.run_id, "battery", result.status, result.summary, result)
+
+
+def _battery_round(
+    ctx: Ctx, changed: list[str] | None, secrets: dict[str, str], stack_log: Path
+) -> StageResult:
+    """Boots the qa stack, probes the stack's dependencies, runs the battery and stops the stack.
+    A dependency failing its probe, before the battery or after an attempt that passed nothing,
+    raises DependencyFailure: infrastructure, with no scenario labelled."""
+    cfg, box, battery = ctx.cfg, ctx.box, ctx.cfg.battery
+    assert battery is not None and cfg.qa is not None
+    logs = paths.logs_dir(ctx.run_id)
+    running: stack.Stack | None = None
+    try:
+        with qa.boot_turn(ctx.run_id, cfg.timeouts["battery"] * 60):
+            running = stack.start(
+                fill(cfg.qa.boot, box.values),
+                cwd=box.src,
+                env={**box.env, **secrets},
+                log=stack_log,
+                wrap=lambda argv: box.wrap("tests", argv),
+            )
+            ready = stack.wait_ready(
+                running, fill(cfg.qa.ready_url, box.values), qa.BOOT_SECONDS, cfg.qa.ready_marker
+            )
+        if not ready:
+            raise proc.StackFailure(
+                f"battery stack not ready or it exited ({running.died() or 'still booting'}); "
+                f"see {stack_log}"
+            )
+        dependency.verdict(box, cfg)
+        attempt = stages.battery_attempt(
+            box, cfg, logs / "battery.log", running.died, lambda: dependency.verdict(box, cfg)
+        )
+        gate = stages.battery_gate(box, cfg, logs / "battery.log") if battery.gate else None
+        tip = gate is not None and ctx.asked.sha == git.resolve_commit(
+            box.repo, config.protected_ref(box.repo)
+        )
+        return stages.run_battery(battery, changed, attempt, gate, tip)
+    finally:
+        if running is not None:
+            running.stop()
 
 
 def _mutant_note(ctx: Ctx) -> str:
@@ -362,6 +479,8 @@ def _run_stage(ctx: Ctx, name: str) -> None:
     try:
         if name == "qa":
             _qa_stage(ctx)
+        elif name == "battery":
+            _battery_stage(ctx)
         else:
             _command_stage(ctx, name)
             if name == "playwright":
@@ -531,7 +650,11 @@ def _outcome(state: RunState, exc: BaseException | None) -> tuple[str, str | Non
     """
     if exc is None:
         broken = any(stage.status == "failed" for stage in state.stages.values())
-        return ("failed" if broken else "passed"), None
+        if broken:
+            return "failed", None
+        if state.cancel_requested:
+            return "cancelled", "cancelled by the operator"
+        return "passed", None
     if isinstance(exc, proc.Cancelled):
         if state.cancel_requested:
             return "cancelled", "cancelled by the operator"
@@ -632,8 +755,8 @@ def finalize(run_id: str, exc: BaseException | None, clean: bool) -> None:
     """Writes the run's final status, report and cycle page; `exc` is what ended the run, if any.
 
     A verification a stack failure ended `error` is queued again once (see `retry`), and a nightly
-    run stopped for a verification every time (see `requeue`); its error names the new run and
-    only the new run's end is announced. A phase run whose QA walked nothing, unless the Claude
+    run stopped for a verification every time (see `requeue`); its error names the new run.
+    A phase run whose QA walked nothing, unless the Claude
     account stopped it, queues its one automatic retry (see `release.retry`) before its release
     is judged again, so the release waits for it.
     """
@@ -648,7 +771,7 @@ def finalize(run_id: str, exc: BaseException | None, clean: bool) -> None:
         broken = next((n for n, s in state.stages.items() if s.status == "failed"), None)
         for stage in state.stages.values():
             if stage.status == "running":
-                stage.status = "failed"
+                stage.status = "cancelled" if status == "cancelled" else "failed"
                 stage.ended = now
                 stage.summary = error or status
             elif stage.status == "pending":
@@ -663,15 +786,18 @@ def finalize(run_id: str, exc: BaseException | None, clean: bool) -> None:
         state.torn_down = clean
         queue.save(state)
         report.write(state, request)
-    if not isinstance(exc, proc.AccountFailure) and (retried := release.retry(state, request)):
-        print(f"qg: phase run {run_id} walked nothing: queued its retry {retried}", file=sys.stderr)
+        if not isinstance(exc, proc.AccountFailure) and (
+            retried := release.retry(state, request)
+        ):
+            print(
+                f"qg: phase run {run_id} walked nothing: queued its retry {retried}",
+                file=sys.stderr,
+            )
     for other in release.sync(run_id):
         report.refresh(other)
     topics.refresh(run_id)
     if again:
         print(f"qg: run {run_id}: {error}", file=sys.stderr)
-    else:
-        notify.finished(run_id)
 
 
 def abandon(run_id: str, reason: str) -> None:

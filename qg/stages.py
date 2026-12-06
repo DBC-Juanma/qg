@@ -1,19 +1,22 @@
 """Stages S1-S4: commands run with the run's environment, per-stage logs, timeouts, summaries."""
 
 import fnmatch
+import json
+import os
 import re
 import shlex
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from qg import affected, git, paths, proc
-from qg.config import HUNT_RERUN_MINUTES, HUNT_RERUNS, Config, Reader, load_yaml
+from qg.config import HUNT_RERUN_MINUTES, HUNT_RERUNS, Battery, Config, Reader
 from qg.queue import CommandRun
 from qg.sandbox import Sandbox
+from qg.strictyaml import load_yaml
 from qg.util import die, fill, read_tail
 
 MAX_FAILURES = 30
@@ -31,6 +34,10 @@ PLAYWRIGHT_COUNT = re.compile(
 PLAYWRIGHT_NAME = re.compile(r"^\s+\[[^\]]+\] › \S.*$")
 PYTEST_FAILURE = re.compile(r"^(?:FAILED|ERROR) \S.*$", re.MULTILINE)
 VITEST_FAILURE = re.compile(r"^\s*FAIL\s+(\S.*)$", re.MULTILINE)
+CARGO_RESULT = re.compile(
+    r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored;", re.MULTILINE
+)
+CARGO_FAILURE = re.compile(r"^test (\S.*?) \.\.\. FAILED$", re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -89,7 +96,8 @@ def _playwright_failures(text: str) -> list[str]:
 
 
 def parse_output(raw: str) -> Parsed:
-    """Reads pytest, vitest and Playwright summaries and failing tests out of command output."""
+    """Reads pytest, vitest, Playwright and cargo test summaries and failing tests out of command
+    output. cargo prints one result per test binary: their counts are added."""
     text = ANSI.sub("", raw)
     summaries: list[str] = []
     tool: str | None = None
@@ -121,7 +129,15 @@ def parse_output(raw: str) -> Parsed:
             passed = playwright.get("passed", 0) + playwright.get("flaky", 0)
             failed = playwright.get("failed", 0) + playwright.get("interrupted", 0)
             skipped = playwright.get("skipped", 0) + playwright.get("did not run", 0)
+    cargo = [tuple(int(n) for n in m.groups()) for m in CARGO_RESULT.finditer(text)]
+    if cargo:
+        ran, broke, ignored = (sum(column) for column in zip(*cargo, strict=True))
+        summaries.append(f"cargo test {ran} passed, {broke} failed, {ignored} ignored")
+        if tool is None:
+            tool = "cargo"
+            passed, failed, skipped = ran, broke, ignored
     failures = [m.group(0) for m in PYTEST_FAILURE.finditer(text)]
+    failures += [f"FAILED {m.group(1)}" for m in CARGO_FAILURE.finditer(text)]
     failures += [f"FAIL {m.group(1)}" for m in VITEST_FAILURE.finditer(text)]
     failures += _playwright_failures(text)
     unique = list(dict.fromkeys(failures))
@@ -171,18 +187,23 @@ def touches(surface: Surface, changed: list[str]) -> list[str]:
     ]
 
 
+SPEC_SUFFIXES = (".spec.ts", ".spec.js", ".spec.mjs")
+
+
 def select_specs(
     cfg: Config, repo: str, sha: str, exists: Callable[[str], bool], everything: bool = False
 ) -> Selection:
-    """Returns the critical specs plus those the surface map ties to the changed files.
+    """Returns the critical specs, every changed spec, and those the surface map ties to the
+    changed files.
 
     `everything` (the nightly run) takes every entry's specs, changed or not.
     """
     candidates = list(cfg.playwright.critical)
     flows: list[str] = []
+    changed = [] if everything else git.changed_files(repo, sha)
+    candidates.extend(name for name in changed if name.endswith(SPEC_SUFFIXES))
     entries = surfaces(cfg, repo, sha)
     if entries:
-        changed = git.changed_files(repo, sha)
         for entry in entries:
             if everything or touches(entry, changed):
                 candidates.extend(entry.specs)
@@ -249,6 +270,10 @@ def merge_shards(
 
 PYTEST_NODE = re.compile(r"^FAILED\s+(\S+::\S+)")
 PLAYWRIGHT_SPOT = re.compile(r"›\s*(\S+?\.\w+):(\d+):\d+")
+FILE_LINE = re.compile(r"^(.+):\d+$")
+SERIAL_MODE = re.compile(
+    r"\bdescribe\.serial\b|\bdescribe\.configure\(\s*\{[^}]*\bmode\s*:\s*['\"`]serial['\"`]"
+)
 ALWAYS = "always fails"
 UNRUNNABLE = "not rerunnable"
 
@@ -266,9 +291,52 @@ def rerun_spec(failure: str) -> str | None:
     return f"{spot.group(1)}:{spot.group(2)}" if spot else None
 
 
+def serial_mode(source: str) -> bool:
+    """Tells whether spec `source` has a `describe.serial` or a serial `describe.configure`."""
+    return SERIAL_MODE.search(source) is not None
+
+
+def serial_spec(src: Path, selected: list[str], spot: str) -> str | None:
+    """Returns the `selected` spec of the serial file `spot` (file:line) names, else None."""
+    named = FILE_LINE.match(spot)
+    if named is None:
+        return None
+    file = named.group(1)
+    found = [spec for spec in selected if spec == file or spec.endswith(f"/{file}")]
+    if len(found) != 1:
+        return None
+    path = src / found[0]
+    if not path.is_file() or not os.access(path, os.R_OK):
+        return None
+    return found[0] if serial_mode(path.read_text(errors="replace")) else None
+
+
+def _cut_short(spot: str, named: set[str | None]) -> bool:
+    """Tells whether a rerun of a serial file failed a test of that file before `spot` (file:line),
+    so the chain stopped and `spot` never ran."""
+    file, line = spot.rsplit(":", 1)
+    return any(
+        other is not None
+        and other.rsplit(":", 1)[0] == file
+        and int(other.rsplit(":", 1)[1]) < int(line)
+        for other in named
+    )
+
+
+KNOWN_PREFIX = "known:"
+
+
 def flake_label(failed: int, runs: int) -> str:
     """Returns `always fails` when every rerun failed, else `flaky N/runs`."""
     return ALWAYS if failed == runs else f"flaky {failed}/{runs}"
+
+
+def tally(labels: Iterable[str]) -> str:
+    """Returns how many of `labels` are each label, every `flaky k/N` counted as `flaky`."""
+    counts = Counter(
+        "flaky" if label.startswith(("flaky", "intermitente")) else label for label in labels
+    )
+    return ", ".join(f"{n} {label}" for label, n in counts.items())
 
 
 def _only_tests_failed(result: StageResult) -> bool:
@@ -279,20 +347,28 @@ def _only_tests_failed(result: StageResult) -> bool:
 
 
 def flake_hunt(sandbox: Sandbox, cfg: Config, result: StageResult) -> StageResult:
-    """Re-runs only the failed tests of a failed Playwright stage and labels each one.
+    """Re-runs the failed tests of a failed Playwright stage and labels each one.
 
     The failed tests run `HUNT_RERUNS` times with the stage's own command on the sandbox's
-    ports and database. A test that failed in every rerun is `always fails`, one that passed
+    ports and database. A test of a serial file (serial_spec) depends on the tests before it,
+    so its whole file runs instead, as the stage named it; the test is still judged by its own
+    file:line, and a rerun that failed an earlier test of its file counts against it, since it
+    never ran. A test that failed in every rerun is `always fails`, one that passed
     some `flaky N/3` (N reruns failed). The stage passes when it failed only by the tests
     it names and every rerun of them passed, each one `flaky 0/3`: its failures are
     cleared, the summary and `flakes` keep the labels. Otherwise the stage stays failed.
     """
     specs = {line: rerun_spec(line) for line in result.failures}
-    runnable = list(dict.fromkeys(spec for spec in specs.values() if spec))
+    targets = {
+        spec: serial_spec(sandbox.src, result.specs, spec) or spec
+        for spec in specs.values()
+        if spec
+    }
+    runnable = list(dict.fromkeys(targets.values()))
     labels = {line: UNRUNNABLE for line, spec in specs.items() if not spec}
     clean = bool(runnable)
     if runnable:
-        failed_runs: dict[str, int] = dict.fromkeys(runnable, 0)
+        failed_runs: dict[str, int] = dict.fromkeys(targets, 0)
         for index in range(1, HUNT_RERUNS + 1):
             log = paths.logs_dir(sandbox.run_id) / f"playwright-hunt{index}.log"
             again = run_commands(
@@ -308,19 +384,15 @@ def flake_hunt(sandbox: Sandbox, cfg: Config, result: StageResult) -> StageResul
             clean = clean and again.status == "passed"
             named = {rerun_spec(line) for line in again.failures}
             crashed = again.status == "failed" and not again.failures
-            for spec in runnable:
-                failed_runs[spec] += spec in named or crashed
+            for spec in failed_runs:
+                stopped = targets[spec] != spec and _cut_short(spec, named)
+                failed_runs[spec] += spec in named or crashed or stopped
         labels |= {
             line: flake_label(failed_runs[spec], HUNT_RERUNS)
             for line, spec in specs.items()
             if spec
         }
-    counts = Counter(
-        "flaky" if label.startswith(("flaky", "intermitente")) else label
-        for label in labels.values()
-    )
-    note = ", ".join(f"{n} {label}" for label, n in counts.items())
-    summary = f"{result.summary}; flake hunt: {note}"
+    summary = f"{result.summary}; flake hunt: {tally(labels.values())}"
     passing = flake_label(0, HUNT_RERUNS)
     if clean and _only_tests_failed(result) and all(v == passing for v in labels.values()):
         return replace(result, status="passed", summary=summary, failures=[], flakes=labels)
@@ -346,11 +418,7 @@ def merge_stress(results: list[StageResult], specs: list[str], flows: list[str])
     flakes = {seen[key]: flake_label(counts[key], runs) for key in seen if seen[key] in failures}
     commands = [run for result in results for run in result.commands]
     broken = any(result.status == "failed" for result in results)
-    tally = Counter(
-        "flaky" if label.startswith(("flaky", "intermitente")) else label
-        for label in flakes.values()
-    )
-    note = ", ".join(f"{n} {label}" for label, n in tally.items())
+    note = tally(flakes.values())
     summary = f"stress {runs} passes: {len(seen)} test(s) failed at least once" + (
         f" ({note})" if note else ""
     )
@@ -435,11 +503,14 @@ def run_commands(
     log: Path,
     selection: Selection | None = None,
     limit: int | None = None,
+    scope: str | None = None,
 ) -> StageResult:
     """Runs `templates` in order in the sandbox, logged to `log`, within the stage's time limit.
 
-    The commands run in static's systemd scope for static, in qa_stack's on the QA lane, else in
-    the tests lane's.
+    The commands run in the systemd scope `scope` when given, else in static's for static, in
+    qa_stack's on the QA lane, else in the tests lane's. Every stage but playwright runs
+    expendable (proc.expendable), so memory
+    pressure kills them before the browser and dev server of a Playwright stage.
     """
     values = {**sandbox.values, "specs": " ".join(shlex.quote(spec) for spec in specs)}
     limit = limit or cfg.timeouts[name]
@@ -463,8 +534,10 @@ def run_commands(
         with log.open("a") as handle:
             handle.write(f"$ {command}\n")
         start = log.stat().st_size
-        lane = "qa_stack" if sandbox.lane == "qa" else "static" if name == "static" else "tests"
-        argv = sandbox.wrap(lane, proc.shell(command))
+        lane = scope or (
+            "qa_stack" if sandbox.lane == "qa" else "static" if name == "static" else "tests"
+        )
+        argv = sandbox.wrap(lane, proc.shell(command), expendable=name != "playwright")
         result = proc.run_logged(
             argv,
             cwd=sandbox.src,
@@ -501,3 +574,217 @@ def run_commands(
     notes = list(selection.notes) if selection else []
     summary = "; ".join([*summaries, *notes]) or f"{len(templates)} command(s) ok"
     return StageResult("passed", summary, failures, runs, specs, flows)
+
+
+BATTERY_SKIPPED = "skipped: no agent path changed"
+OUTCOMES = ("PASS", "FAIL", "INFRA")
+INFRA = "infra"
+MISSING = "missing from the rerun's result"
+PASSED = "passed"
+LABELS_FILE = ".qg-battery-labels.json"
+
+
+@dataclass(frozen=True)
+class Outcome:
+    """One scenario of a battery run: PASS, FAIL or INFRA, and why."""
+
+    status: str
+    reason: str = ""
+
+
+UNKNOWN_DIFF = "no base to diff against"
+
+
+def battery_paths(battery: Battery, changed: list[str] | None) -> list[str]:
+    """Returns the changed paths that match the battery's agent globs; none means it never runs.
+    `changed` None is a change whose diff is unknown (no base): it runs, as UNKNOWN_DIFF."""
+    if changed is None:
+        return [UNKNOWN_DIFF]
+    return affected.touching(changed, battery.paths)
+
+
+def battery_attempt(
+    sandbox: Sandbox,
+    cfg: Config,
+    log: Path,
+    died: Callable[[], str],
+    check: Callable[[], None] = lambda: None,
+) -> Callable[[list[str] | None], dict[str, Outcome]]:
+    """Returns the attempt run_battery calls: it runs the battery's `run`, or its `rerun` with
+    `{scenarios}` the asked ids, on the sandbox in the tests lane, and reads the result file,
+    removed before and after so no attempt reads another's. `died` tells why the stack is gone;
+    a dead stack raises StackFailure, never a verdict. `check` probes the stack's dependencies and
+    raises when one fails; it runs after an attempt that left no result, passed nothing or ran
+    under half of the scenarios asked, so no label comes from an attempt on a broken dependency."""
+    battery = cfg.battery
+    assert battery is not None
+    target = sandbox.src / battery.result
+
+    def attempt(ids: list[str] | None) -> dict[str, Outcome]:
+        """Runs the whole battery, or the scenarios `ids`, and returns their outcomes."""
+        target.unlink(missing_ok=True)
+        template = battery.run
+        if ids is not None:
+            template = fill(battery.rerun, {"scenarios": shlex.quote(",".join(ids))})
+        run_commands(sandbox, cfg, "battery", (template,), [], [], log, scope="tests")
+        gone = died()
+        if gone:
+            raise proc.StackFailure(f"the battery's stack died: {gone}")
+        try:
+            try:
+                outcomes = read_battery(target)
+            except ValueError:
+                check()
+                raise
+        finally:
+            target.unlink(missing_ok=True)
+        ran = [key for key in outcomes if ids is None or key in ids]
+        if not any(o.status == "PASS" for o in outcomes.values()) or (
+            ids is not None and len(ran) * 2 < len(ids)
+        ):
+            check()
+        return outcomes
+
+    return attempt
+
+
+def battery_gate(
+    sandbox: Sandbox, cfg: Config, log: Path
+) -> Callable[[dict[str, object]], tuple[int, list[str]]]:
+    """Returns the gate run_battery calls: it writes the labels document to LABELS_FILE in the
+    checkout, removed before and after, runs the battery's `gate` with `{labels}` that path on the
+    sandbox in the tests lane, logs it, and returns its exit code and non-empty stdout lines."""
+    battery = cfg.battery
+    assert battery is not None and battery.gate
+    target = sandbox.src / LABELS_FILE
+
+    def gate(document: dict[str, object]) -> tuple[int, list[str]]:
+        """Runs the gate on `document` and returns its exit code and stdout lines."""
+        target.unlink(missing_ok=True)
+        target.write_text(json.dumps(document, indent=2))
+        values = {**sandbox.values, "labels": shlex.quote(LABELS_FILE)}
+        command = fill(battery.gate, values)
+        argv = sandbox.wrap("tests", proc.shell(command), expendable=True)
+        try:
+            done = proc.run(
+                argv, cwd=sandbox.src, env=sandbox.env, timeout=cfg.timeouts["battery"] * 60
+            )
+        finally:
+            target.unlink(missing_ok=True)
+        with log.open("a") as handle:
+            handle.write(f"$ {command}\n{done.stdout}{done.stderr}exit {done.returncode}\n")
+        return done.returncode, [line for line in done.stdout.splitlines() if line.strip()]
+
+    return gate
+
+
+def read_battery(path: Path) -> dict[str, Outcome]:
+    """Returns the outcome per scenario id of the result file `path`, a JSON object of
+    id -> {status, reason}; raises ValueError when it is absent or malformed."""
+    if not path.is_file():
+        raise ValueError(f"the battery left no result at {path}")
+    raw = json.loads(path.read_text())
+    if not isinstance(raw, dict):
+        raise ValueError(f"{path}: expected an object of scenario id to outcome")
+    found = {}
+    for key, body in raw.items():
+        status = body.get("status") if isinstance(body, dict) else None
+        reason = body.get("reason", "") if isinstance(body, dict) else None
+        if status not in OUTCOMES or not isinstance(reason, str):
+            raise ValueError(f"{path}: scenario {key}: expected status in {OUTCOMES} and a reason")
+        found[key] = Outcome(status, reason)
+    return found
+
+
+def battery_label(first: Outcome, reruns: list[Outcome]) -> str:
+    """Returns `infra` when the scenario never failed but on infrastructure, else the flake label
+    of the reruns that were not INFRA (`always fails` or `flaky k/N`)."""
+    judged = [outcome for outcome in reruns if outcome.status != "INFRA"]
+    failed = sum(outcome.status == "FAIL" for outcome in judged)
+    if not judged or (first.status == "INFRA" and not failed):
+        return INFRA
+    return flake_label(failed, len(judged))
+
+
+def run_battery(
+    battery: Battery,
+    changed: list[str] | None,
+    attempt: Callable[[list[str] | None], dict[str, Outcome]],
+    gate: Callable[[dict[str, object]], tuple[int, list[str]]] | None = None,
+    protected_tip: bool = False,
+) -> StageResult:
+    """Runs the battery when `changed` touches the agent, reruns what did not pass and judges it.
+
+    `attempt(None)` runs the whole battery, `attempt(ids)` only those scenarios; each returns the
+    outcome per scenario. Every scenario that did not pass runs `battery.reruns` more times; a
+    rerun that lacks it counts as FAIL. A scenario is `always fails`, `flaky k/N` or `infra`
+    (battery_label). The stage fails only by `always fails`, and its failures are every such
+    scenario with its reason, the one batch a fix starts from; flaky and infra are in the summary.
+    With `gate`, it is called with {protected_tip, scenarios: id -> {label, reason}} over every
+    scenario of the first attempt (`passed` included) and its exit code is the verdict: nonzero
+    fails with each stdout line, or `battery gate exited N` when it printed none. A gate may
+    print `known: id1,id2` (the ids its baseline holds; never a failure line): when it exits 0
+    but more than half of the scenarios always fail and none of those is among the known ids, the
+    stage fails, for a baseline that no longer names the scenarios (renamed ids) judges nothing.
+    """
+    touched = battery_paths(battery, changed)
+    if not touched:
+        return StageResult("passed", BATTERY_SKIPPED, [], [], [], [])
+    first = attempt(None)
+    if not first:
+        return StageResult("failed", "the battery's result holds no scenario", [], [], [], [])
+    again = [key for key, outcome in first.items() if outcome.status != "PASS"]
+    seen: dict[str, list[Outcome]] = {key: [] for key in again}
+    for _ in range(battery.reruns if again else 0):
+        answer = attempt(again)
+        for key in again:
+            seen[key].append(answer.get(key, Outcome("FAIL", MISSING)))
+    labels = {key: battery_label(first[key], seen[key]) for key in again}
+    reasons = {
+        key: next(
+            (o.reason for o in [first[key], *seen[key]] if o.status != "PASS" and o.reason),
+            "",
+        )
+        for key in again
+    }
+    failures = [f"{key}: {reasons[key]}" for key, label in labels.items() if label == ALWAYS]
+    flaky = [
+        f"{key} ({label}): {reasons[key]}"
+        for key, label in labels.items()
+        if label.startswith("flaky")
+    ]
+    infra = [f"{key}: {reasons[key]}" for key, label in labels.items() if label == INFRA]
+    passed = len(first) - len(again)
+    parts = [
+        f"battery on {len(touched)} agent path(s): {len(first)} scenario(s), {passed} passed, "
+        f"{len(failures)} always fails, {len(flaky)} flaky, {len(infra)} infra "
+        f"({battery.reruns} reruns)"
+    ]
+    if flaky:
+        parts.append(f"flaky: {'; '.join(flaky)}")
+    if infra:
+        parts.append(f"infra: {'; '.join(infra)}")
+    if gate is not None:
+        scenarios = {
+            key: {"label": labels.get(key, PASSED), "reason": reasons.get(key, "")} for key in first
+        }
+        code, lines = gate({"protected_tip": protected_tip, "scenarios": scenarios})
+        parts.append(f"verdict from the battery gate (exit {code})")
+        known = {
+            item.strip()
+            for line in lines
+            if line.startswith(KNOWN_PREFIX)
+            for item in line.removeprefix(KNOWN_PREFIX).split(",")
+            if item.strip()
+        }
+        lines = [line for line in lines if not line.startswith(KNOWN_PREFIX)]
+        failures = (lines or [f"battery gate exited {code}"])[:MAX_FAILURES] if code else []
+        failing = [key for key, label in labels.items() if label == ALWAYS]
+        if not code and known and len(failing) * 2 > len(first) and not known.intersection(failing):
+            failures = [
+                f"battery gate exited 0 but {len(failing)} of {len(first)} scenario(s) always "
+                f"fail or did not run and the gate knew none of the failing ids: "
+                f"{', '.join(failing)}"
+            ][:MAX_FAILURES]
+    status = "failed" if failures else "passed"
+    return StageResult(status, "; ".join(parts), failures, [], [], [], labels)

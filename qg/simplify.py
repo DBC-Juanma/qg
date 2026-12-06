@@ -38,6 +38,7 @@ PROTECTED_DIRS = frozenset(
         "alembic",
         "migrations",
         ".claude",
+        ".qg",
         ".github",
         ".git",
     }
@@ -294,11 +295,10 @@ def run_simplify(box: Sandbox, cfg: Config, request: Request) -> SimplifyOutcome
     try:
         atomic_write(sdir / "diff.patch", git.diff_between(box.repo, base, box.sha))
         files = git.paths_between(box.repo, base, box.sha)
-        audited = (
-            audit.run(box, cfg, base, reviewable(box, base, limits.paths), hidden)
-            if cfg.audit is not None and request.mode == "nightly"
-            else None
-        )
+        audited = None
+        if cfg.audit is not None and request.mode == "nightly":
+            start = audit.audit_start(box.repo, base)
+            audited = audit.run(box, cfg, start, reviewable(box, start, limits.paths), hidden)
         needed = cfg.timeouts["simplify"] * 60 + jail.LOGIN_MARGIN_SECONDS
         jail.ensure_login(jail.claude_binary(), base_env(), needed)
         if porcelain(box.src):
