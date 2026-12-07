@@ -87,7 +87,7 @@ def main():
         claude += ["--plugin-dir", plugin_dir()]
     if has_profile:
         claude += ["--settings", str(profile)]
-    claude += ["--dangerously-skip-permissions", "--model", a.model]
+    claude += ["--permission-mode", "auto", "--model", a.model]
     if a.effort:
         claude += ["--effort", a.effort]
     claude += ["--", prompt]

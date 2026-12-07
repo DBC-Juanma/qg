@@ -29,7 +29,8 @@ silently misses references).
 - `orca-worker NAME BRIEF [--repo DIR] [--model ID] [--effort LEVEL] [--dry-run]`: one command to launch an Orca
   worker. Runs `brief-lint`, creates the worktree (`orca worktree create`) and opens a terminal running `claude`
   with `--settings <repo>/.claude/worker-profile.json` when the project has one (the flag beats the main checkout's
-  settings). The profile belongs to the project and is versioned with it.
+  settings), in auto permission mode (`--permission-mode auto`): Claude Code's classifier approves safe actions and
+  stops risky ones, instead of skipping every permission check. The profile belongs to the project and is versioned with it.
 - `brief-lint`: checks a brief has what a worker needs (paths, how to verify, a report cap) before launch.
 - `peek`: reads a slice of a file without dumping it.
 - `visual-check A.png B.png`: compares screenshots in text; `--thumb` shrinks an image.
