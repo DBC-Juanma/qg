@@ -26,13 +26,12 @@ def claude_command(
     add_dir: Path,
     tools: str,
     readable: tuple[Path, ...] = (),
-    verbose: bool = False,
     model: str = "opus",
 ) -> list[str]:
     """Returns the headless Claude Code command: file tools only, no shell, no MCP, no browser;
     its file tools reach the working directory, `add_dir` and each of `readable`. A cap given as
-    None is not passed: the agent runs uncapped. `verbose` puts every message, tool calls and
-    their results included, in the JSON output; `model` is the model it runs on."""
+    None is not passed: the agent runs uncapped. Its output streams every message, tool calls and
+    their results included, then the result; `model` is the model it runs on."""
     return [
         str(claude),
         "-p",
@@ -42,8 +41,8 @@ def claude_command(
         *(["--max-turns", str(max_turns)] if max_turns is not None else []),
         *(["--max-budget-usd", f"{max_cost_usd:g}"] if max_cost_usd is not None else []),
         "--output-format",
-        "json",
-        *(["--verbose"] if verbose else []),
+        "stream-json",
+        "--verbose",
         "--restricted",
         "--strict-mcp-config",
         f"--tools={tools}",
@@ -58,6 +57,7 @@ def confined(
     prompt: str,
     *,
     name: str,
+    stage: str,
     tools: str,
     edits: bool,
     max_turns: int | None,
@@ -66,25 +66,25 @@ def confined(
     limit: float,
     needed: float,
     readable: tuple[Path, ...] = (),
-    verbose: bool = False,
     retry_on_limit: bool = False,
     model: str = "opus",
+    home: Path | None = None,
 ) -> AgentResult:
     """Runs one headless Claude Code in the jail over the sandbox checkout, writable only when
     `edits`, on `model`, with `out_dir` its one other writable directory and `readable` shown
     read-only; its output lands in `logs/<name>-output.json` and its log in
-    `logs/<name>-agent.log`, both out of the agent's reach. Raises AccountFailure when the CLI
-    refused to run it (see `qa.usage_limit`), after the one retry on another account when
-    `retry_on_limit`."""
+    `logs/<name>-agent.log`, both out of the agent's reach, and what it spent in the ledger of
+    stage `stage` (see qg.usage). Its fresh HOME is `home`, by default the run's one simplify
+    home; agents running at once need one each. Raises AccountFailure when the CLI refused to run
+    it (see `qa.usage_limit`), after the one retry on another account when `retry_on_limit`."""
     claude = jail.claude_binary()
-    home = paths.simplify_home(box.run_id)
+    home = home or paths.simplify_home(box.run_id)
     err = paths.logs_dir(box.run_id) / f"{name}-agent.log"
     out = paths.logs_dir(box.run_id) / f"{name}-output.json"
+    ledger = paths.usage_file(box.run_id, stage)
     jail.prepare_home(home, needed)
     command = jail.command(
-        claude_command(
-            claude, prompt, max_turns, max_cost_usd, out_dir, tools, readable, verbose, model
-        ),
+        claude_command(claude, prompt, max_turns, max_cost_usd, out_dir, tools, readable, model),
         workdir=box.src,
         writable=[out_dir],
         workdir_writable=edits,
@@ -99,7 +99,13 @@ def confined(
         agent = (
             qa.retry_on_usage_limit(
                 lambda left, _resumed: qa.run_agent(
-                    command, cwd=box.src, env=base_env(), out=out, err=err, timeout=left
+                    command,
+                    cwd=box.src,
+                    env=base_env(),
+                    out=out,
+                    err=err,
+                    timeout=left,
+                    ledger=ledger,
                 ),
                 home=home,
                 budget=limit,
@@ -108,7 +114,15 @@ def confined(
                 renew=lambda valid: jail.ensure_login(claude, base_env(), valid),
             )
             if retry_on_limit
-            else qa.run_agent(command, cwd=box.src, env=base_env(), out=out, err=err, timeout=limit)
+            else qa.run_agent(
+                command,
+                cwd=box.src,
+                env=base_env(),
+                out=out,
+                err=err,
+                timeout=limit,
+                ledger=ledger,
+            )
         )
     finally:
         jail.discard_home(home)

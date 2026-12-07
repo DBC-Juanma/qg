@@ -36,7 +36,9 @@ class CommandRun:
 
 @dataclass
 class StageState:
-    """Progress and outcome of one stage of a run."""
+    """Progress and outcome of one stage of a run. Cost, turns and tokens are what its Claude
+    runs spent, however they ended (see qg.usage); `partial` when one ended before its result,
+    so the cost, turns and output tokens are a floor."""
 
     status: str = "pending"
     started: str | None = None
@@ -48,6 +50,11 @@ class StageState:
     flows: list[str] = field(default_factory=list)
     cost_usd: float | None = None
     turns: int | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cache_creation_input_tokens: int | None = None
+    cache_read_input_tokens: int | None = None
+    partial: bool = False
     fingerprint: str = ""
     reused_from: str | None = None
     owners: list[str] = field(default_factory=list)

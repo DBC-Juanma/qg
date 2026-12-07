@@ -2,7 +2,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Read|Bash|mcp__claude-in-chrome__computer",
+        "matcher": "Read|Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__claude-in-chrome__computer",
         "hooks": [{ "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/guard.py\"" }]
       }
     ],

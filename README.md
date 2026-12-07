@@ -371,7 +371,7 @@ What `qg verify` does:
 
 | Command | What it does |
 |---|---|
-| `qg check <sha> --env prod\|staging [--repo PATH] [--dry-run] [--unverified REASON]` | Exit 0 only when a finished run of that sha's tree satisfies the env policy, or, when that tree has no finished run, when the sha is a merge of two parents, one of which (the verified parent) has such a run and is not already held by the env's last recorded deploy (unless that deploy is this sha, checked again), and the sha's tree is exactly git's clean automatic merge of the two (`git merge-tree --write-tree`): a release merged into a master that moved during its run passes without a new run. The OK line names the verified parent and the base, the commits the run never saw are printed (20 and a count) and recorded as the deploy's warnings, so `qg escapes` counts it `warned`, never `clean`; a merge resolved or edited by hand, or whose own tree has a NOT READY run, is NOT VERIFIED. Known gap: a READY master tip never deployed to that env counts as a verified parent, so a clean merge of an unverified branch into it passes, listed as unseen commits. On OK it records the sha in `deployed.json` (the base of the next plan) and closes the cycle of the run (of every phase run for a release); `--dry-run` records nothing. A run that simplified verified another tree, so the requested sha is NOT VERIFIED until `qg/simplified/<run-id>` is fast-forwarded into the branch; the output names the ref. `--unverified` skips the check, appends `{when, repo, sha, tree, env, reason, last_run_id, open_findings}` to `overrides.log`, prints a loud warning and exits 0. |
+| `qg check <sha> --env prod\|staging [--repo PATH] [--dry-run] [--unverified REASON [--order WORDS]]` | Exit 0 only when a finished run of that sha's tree satisfies the env policy, or, when that tree has no finished run, when the sha is a merge of two parents, one of which (the verified parent) has such a run and is not already held by the env's last recorded deploy (unless that deploy is this sha, checked again), and the sha's tree is exactly git's clean automatic merge of the two (`git merge-tree --write-tree`): a release merged into a master that moved during its run passes without a new run. The OK line names the verified parent and the base, the commits the run never saw are printed (20 and a count) and recorded as the deploy's warnings, so `qg escapes` counts it `warned`, never `clean`; a merge resolved or edited by hand, or whose own tree has a NOT READY run, is NOT VERIFIED. Known gap: a READY master tip never deployed to that env counts as a verified parent, so a clean merge of an unverified branch into it passes, listed as unseen commits. On OK it records the sha in `deployed.json` (the base of the next plan) and closes the cycle of the run (of every phase run for a release); `--dry-run` records nothing. A run that simplified verified another tree, so the requested sha is NOT VERIFIED until `qg/simplified/<run-id>` is fast-forwarded into the branch; the output names the ref. `--unverified` skips the check, appends `{when, repo, sha, tree, env, reason, order, last_run_id, open_findings}` to `overrides.log`, prints a loud warning and exits 0; `--order WORDS` carries the operator's order, required on prod when `verify.release_branches` is set, where prod also takes only a release run of a release branch (see `verify.release_branches`). |
 | `qg deployed <sha> --env prod\|staging [--repo PATH]` | Sets the last-deployed record by hand. |
 | `qg escape <brought> <requirement\|build\|unknown> "<what>" [--fixed SHA] [--repo PATH]` | Records a defect found after a deploy: the commit that brought it, the one that fixed it (default HEAD, must come after) and its cause. |
 | `qg escapes [--days 60]` | Per repo and env, the deploys of the window, how many first shipped a defect fixed later, split by what qg had said (clean, minor, warned, unverified, by hand) and by cause. |
@@ -400,6 +400,7 @@ What `qg verify` does:
 | `qg prd-artifact <prd> <url>` | Stores the artifact URL of a PRD on every phase cycle of it. |
 | `qg cycle-assign <cycle> <prd> <phase>` | Maps a cycle that predates `--prd`/`--phase` to a PRD phase (one-off). |
 | `qg board` | Writes `~/.local/state/qg/board.html`, a static table of the last run per repo and branch with verdict, findings, stage times and links, and prints its path. |
+| `qg ui [--port 8765]` | Serves a live page on 127.0.0.1 only, read from the state root on every request and refreshed every 15 s: what needs attention (a nightly that errored, timed out or is missing for over 26 h, a run stuck past its deadline, a forced deploy in the last 24 h), each project (queued and running, last verdict on the protected branch, last nightly, last deploy per env, forced deploys in 7 days), the last 14 nights per project with gaps, the `releases/rc-*.md` of each protected branch with their Status, and the runs filtered by project and mode with a detail page (stages, findings, report.md). |
 
 **Repository setup and rules**
 
@@ -434,7 +435,7 @@ backend's verdict and log both to `shadow.jsonl`.
 State lives under `~/.local/state/qg` (override with `QG_STATE_ROOT`):
 
 ```
-enabled  queue.lock  playwright.lock  qa-boot.lock  overrides.log  deployed.json  board.html  settings.json  prune.stamp
+enabled  queue.lock  playwright.lock  qa-boot.lock  overrides.log  gate.log  deployed.json  board.html  settings.json  prune.stamp
 runs/<id>/        request.json state.json plan.md report.md report.json findings.json qa.json logs/ executor.log src/
 cycles/<id>/      cycle.json page.html attempts/<run-id>.json topics/ topics.json thumbs/
 cache/venvs/<sha256(uv.lock)[:16]>   cache/node/<package>-<sha256(yarn.lock)[:16]>
@@ -715,6 +716,31 @@ stays YAML, parsed strictly (no duplicate key, `<<` merge key, alias, anchor or 
   resolves to it, `qg status` lists the pending releases, and `qg cancel tk-...` withdraws only that
   requester's phases. The pending requests live in the state root (`pending-releases.json`) and survive a
   runner restart. `qg retest`, `qg resume`, `qg lite` and `qg check` are unaffected
+- `verify.release_branches`: optional, with `verify.batch_only`: a list of fnmatch globs of local branches (such as
+  `["rc/*"]`) whose tip is accepted like the protected branch's tip; a release request on one is ticketed apart
+  from master's and starts on that branch's tip at that moment. A non-empty list also turns on the
+  release-candidate gates (a repository without it is unaffected):
+  - QA only on an rc tip: `qg verify --release` and a phase close (`--prd --phase` without `--no-qa`) are refused
+    unless the ref is the tip of a matching branch; the refusal says to create an rc branch or ask the release
+    manager for one. A release ticket for the protected branch is refused when queued (`--release` while a run is
+    in flight) and fails when the runner would start it. `--no-qa` batch runs and nightlies stay allowed.
+  - Prod only from an RC: `qg check --env prod` passes only on a release run of a matching branch for the tree, or
+    on the clean merge of such a run's tip with a moved protected branch; a READY run of plain master no longer
+    satisfies prod. Other envs are unchanged.
+  - Forced prod deploys only by order: `qg check --env prod --unverified REASON` also needs
+    `--order "<the operator's words>"`; both go to `overrides.log` and to the deploy history (`qg escapes` lists
+    each forced deploy with its order), and qg prints that the commit must join the current RC. Without
+    `--order` it is refused.
+  - Every refusal of these gates is appended to `gate.log` in the state root (JSON lines: time, repo, command,
+    ref, reason); `qg ui` shows the last 7 days under "Gate refusals" and a banner line when one occurred in
+    the last 24 h
+- `verify.phase_branches`: optional: regexes with a `(?P<prd>...)` group, searched in the upper-cased subject of
+  each commit, that name a PRD by the project's branch convention (such as
+  `["(?<![A-Z0-9])FIX\\d+-(?P<prd>[A-Z][A-Z0-9]*)(?![A-Z0-9])"]` for `FIX8-SALE`); a match attributes the commit
+  to every phase cycle of that PRD when a release decides whether a phase's earlier QA still stands. Without
+  it a commit is attributed by a ticket tag (`YED-76·P1`), a `PRD-P1` or `PRD:P1` tag of a known phase, or a
+  finding id; a commit attributed to none counts for every phase. Files under `releases/` and files the
+  protected ref's `.qgignore` matches never count
 - `services`: optional: systemd user units the app stacks need
 - `containers`: optional: throwaway containers per lane, started empty like Postgres
 - `containers.qdrant`: on the host network: the image is told its ports and bind address by env

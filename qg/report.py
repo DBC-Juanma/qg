@@ -4,11 +4,12 @@ import html
 import json
 import os
 import re
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from qg import acs, checkers, config, cycles, paths, phase_scope, queue, redact, release
+from qg import acs, checkers, config, cycles, nightly, paths, phase_scope, queue, redact, release
 from qg.config import Policy
 from qg.proc import KILL_CODES
 from qg.queue import Request, RunState, StageState
@@ -636,15 +637,25 @@ def note_of(finding: Finding) -> str:
     return f"{finding.severity} {finding.id} {finding.title}{acknowledged}"
 
 
-def best_run(repo: str, tree: str, policy: Policy) -> tuple[RunState | None, list[str]]:
+def best_run(
+    repo: str, tree: str, policy: Policy, accept: Callable[[RunState], bool] | None = None
+) -> tuple[RunState | None, list[str]]:
     """Returns a run of `tree` satisfying `policy`, or the newest run with why it falls short.
 
-    Stages are judged per run, findings over every trusted run of the tree.
+    Stages are judged per run, findings over every trusted run of the tree; only runs `accept`
+    takes (all when None) can be returned.
     """
     runs = tree_runs(repo, tree)
-    judged = [run for run in runs if run.mode != "phase" and run.status in ("passed", "failed")]
+    judged = [
+        run
+        for run in runs
+        if run.mode != "phase"
+        and run.status in ("passed", "failed")
+        and (accept is None or accept(run))
+    ]
     if not judged:
-        return None, [f"no finished verification run exists for tree {tree[:12]}"]
+        kind = "verification run" if accept is None else "run this env accepts"
+        return None, [f"no finished {kind} exists for tree {tree[:12]}"]
     known = located(runs)
     for run in judged:
         if not judge(run, policy, known):
@@ -812,6 +823,8 @@ def _markdown(
     """Builds report.md."""
     name = Path(state.repo).name
     lines = [f"# {verdict}: {name} {state.branch} @ {state.sha[:8]}", ""]
+    if state.mode == "nightly":
+        lines += nightly.digest(state, verdict, findings)
     lines += [
         f"- run: `{state.id}` ({state.status})",
         f"- env: {state.env}",

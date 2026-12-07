@@ -25,6 +25,7 @@ NODE = CACHE / "node"
 NPM = CACHE / "npm"
 ENABLED = STATE_ROOT / "enabled"
 OVERRIDES = STATE_ROOT / "overrides.log"
+GATE_LOG = STATE_ROOT / "gate.log"
 SHADOW = STATE_ROOT / "shadow.jsonl"
 SHADOW_PENDING = STATE_ROOT / "shadow-pending.jsonl"
 DEPLOYED = STATE_ROOT / "deployed.json"
@@ -62,6 +63,11 @@ def request_file(run_id: str) -> Path:
 def logs_dir(run_id: str) -> Path:
     """Returns the directory of the run's per-stage logs."""
     return run_dir(run_id) / "logs"
+
+
+def usage_file(run_id: str, stage: str) -> Path:
+    """Returns the ledger of what the Claude runs of stage `stage` of run `run_id` spent."""
+    return run_dir(run_id) / "usage" / f"{stage}.jsonl"
 
 
 def src_dir(run_id: str) -> Path:

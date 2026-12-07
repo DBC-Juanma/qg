@@ -324,6 +324,7 @@ def run_simplify(box: Sandbox, cfg: Config, request: Request) -> SimplifyOutcome
             box,
             prompt,
             name="simplify",
+            stage="simplify",
             tools=TOOLS,
             edits=True,
             max_turns=limits.max_turns,

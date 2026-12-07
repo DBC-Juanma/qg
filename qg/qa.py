@@ -34,6 +34,7 @@ from qg import (
     stack,
     stages,
     twins,
+    usage,
 )
 from qg.config import Config, Qa, parse
 from qg.cycle_page import Merged
@@ -239,7 +240,7 @@ def claude_command(
         "--max-budget-usd",
         f"{max_cost_usd:g}",
         "--output-format",
-        "json",
+        "stream-json",
         "--verbose",
         "--restricted",
         "--strict-mcp-config",
@@ -813,27 +814,39 @@ def _terminate_group(child: "subprocess.Popen[bytes]") -> None:
 
 
 def run_agent(
-    command: list[str], *, cwd: Path, env: dict[str, str], out: Path, err: Path, timeout: float
+    command: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    out: Path,
+    err: Path,
+    timeout: float,
+    ledger: Path,
 ) -> AgentRun:
-    """Runs the agent in its own process group under `timeout`; the group dies with the call."""
-    with out.open("wb") as stdout, err.open("ab") as stderr:
-        child = subprocess.Popen(
-            command,
-            cwd=cwd,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=stdout,
-            stderr=stderr,
-            start_new_session=True,
-            preexec_fn=proc.default_signals,
-        )
-        timed_out = False
-        try:
-            child.wait(timeout=max(timeout, 1))
-        except subprocess.TimeoutExpired:
-            timed_out = True
-        finally:
-            _terminate_group(child)
+    """Runs the agent in its own process group under `timeout`; the group dies with the call.
+    What it spent goes to `ledger` however it ends (see qg.usage)."""
+    entry = usage.started(ledger, out)
+    try:
+        with out.open("wb") as stdout, err.open("ab") as stderr:
+            child = subprocess.Popen(
+                command,
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=stdout,
+                stderr=stderr,
+                start_new_session=True,
+                preexec_fn=proc.default_signals,
+            )
+            timed_out = False
+            try:
+                child.wait(timeout=max(timeout, 1))
+            except subprocess.TimeoutExpired:
+                timed_out = True
+            finally:
+                _terminate_group(child)
+    finally:
+        usage.finished(ledger, entry, out)
     return AgentRun(child.returncode, timed_out)
 
 
@@ -928,13 +941,14 @@ def retry_on_usage_limit(
 
 
 def read_result(path: Path) -> dict[str, Any] | None:
-    """Returns the result object of claude's JSON output, None when it is missing or unreadable."""
+    """Returns the result object of claude's output (a stream, the verbose array or the object
+    alone), None when it is missing or unreadable."""
     if not path.exists() or not path.read_text().strip():
         return None
     try:
         data = json.loads(path.read_text())
     except ValueError:
-        return None
+        data = usage.events(path)
     if isinstance(data, list):
         results = [i for i in data if isinstance(i, dict) and i.get("type") == "result"]
         data = results[-1] if results else None
@@ -1220,11 +1234,12 @@ def run_repair(
     tools: Any,
     logs: Path,
     max_cost_usd: float,
+    ledger: Path,
 ) -> AgentRun:
     """Runs one fresh short agent in the QA jail that rewrites out/findings.json.
 
     It uses the QA agent's mechanics (Read and Write only, no MCP server) but no resumed session.
-    Its stdout and stderr both end up in logs/qa-repair-output.json.
+    Its stdout and stderr both end up in logs/qa-repair-output.json; what it spent in `ledger`.
     """
     mcp = qa_dir / "mcp-repair.json"
     atomic_write(mcp, '{"mcpServers": {}}\n')
@@ -1266,6 +1281,7 @@ def run_repair(
             out=output,
             err=errors,
             timeout=seconds,
+            ledger=ledger,
         ),
         home=home,
         budget=REPAIR_SECONDS,
@@ -2071,6 +2087,7 @@ def run_qa(box: Sandbox, cfg: Config, request: Request) -> QaOutcome:
                             out=_out,
                             err=logs / "qa-agent.log",
                             timeout=seconds,
+                            ledger=paths.usage_file(box.run_id, "qa"),
                         )
 
                     clock = keep_clock(qa_dir / CLOCK_FILE, deadline)
@@ -2144,6 +2161,7 @@ def run_qa(box: Sandbox, cfg: Config, request: Request) -> QaOutcome:
                         tools=tools,
                         logs=logs,
                         max_cost_usd=qa.max_cost_usd,
+                        ledger=paths.usage_file(box.run_id, "qa"),
                     )
 
                 try:

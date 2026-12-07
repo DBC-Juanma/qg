@@ -25,6 +25,7 @@ from qg import (
     escapes,
     estimate,
     executor,
+    gate,
     git,
     init,
     inplace,
@@ -49,6 +50,7 @@ from qg import (
     spec,
     stages,
     topics,
+    ui,
     verifier,
 )
 from qg import agent as agents
@@ -338,7 +340,9 @@ def _resolve_base(repo: str, env: str, base_arg: str | None, sha: str) -> tuple[
     if known:
         last = git.resolve_commit(repo, known["sha"])
         if not git.is_ancestor(repo, last, sha):
-            return git.merge_base(repo, last, sha), f"the merge base of the last deploy to {env} ({known['at']})"
+            return git.merge_base(
+                repo, last, sha
+            ), f"the merge base of the last deploy to {env} ({known['at']})"
         return last, f"the last deploy to {env} ({known['at']})"
     return "", ""
 
@@ -615,6 +619,7 @@ def cmd_release(args: argparse.Namespace, out: list[str] | None = None) -> int:
     if len(set(phases)) != len(phases):
         die("--phases names a phase twice")
     plans = _phase_plans(args.plan_dir, phases)
+    _guard_qa(args.repo, args.ref, "qg verify --release")
     sha = git.resolve_commit(args.repo, args.ref)
     branch = git.branch_of(args.repo, args.ref)
     repo = git.canonical_repo(args.repo)
@@ -642,7 +647,7 @@ def cmd_release(args: argparse.Namespace, out: list[str] | None = None) -> int:
         qa=False,
         reuse=not args.force and args.stress == 1,
         stress=args.stress,
-        prd="RELEASE",
+        prd=cycles.RELEASE_PRD,
         phase=sha[:12],
         run_mode="release",
         phases=names,
@@ -685,8 +690,9 @@ def cmd_release(args: argparse.Namespace, out: list[str] | None = None) -> int:
 
 def _start_pending_releases() -> None:
     """Starts, for each repo and branch whose release requests wait while nothing of the repo is
-    in flight, one release for all of them on the tip of its protected branch at this moment,
-    through `cmd_release`. A release that cannot be queued fails its tickets with the reason."""
+    in flight, one release for all of them on the tip of the requested branch (the protected one
+    or a release branch) at this moment, through `cmd_release`. A release that cannot be queued
+    fails its tickets with the reason."""
     with queue.locked():
         for batch in pending.batches():
             if _in_flight(batch.repo) is not None:
@@ -739,22 +745,52 @@ def _in_flight(repo: str) -> RunState | None:
     )
 
 
+def _release_branch(repo: str, ref: str, sha: str, patterns: tuple[str, ...]) -> str | None:
+    """Returns the local branch `ref` names when it matches one of the `patterns` globs and
+    `sha` is its tip, else None."""
+    branch = git.branch_of(repo, ref)
+    if branch == "detached" or not gate.matches(branch, patterns):
+        return None
+    return branch if git.tip_of_branch(repo, branch) == sha else None
+
+
+def _guard_qa(repo: str, ref: str, command: str) -> None:
+    """Refuses, when the protected verify.json names `verify.release_branches`, a run with QA (a
+    release or a phase close) of `ref` unless `ref` is the tip of a matching branch; the refusal
+    goes to gate.log."""
+    sha = git.resolve_commit(repo, ref)
+    patterns = config.load(repo, sha).config.release_branches
+    if not patterns or _release_branch(repo, ref, sha, patterns) is not None:
+        return
+    gate.refuse(
+        git.canonical_repo(repo),
+        command,
+        ref,
+        f"{git.canonical_repo(repo)} runs QA only on the tip of a release branch "
+        f"({', '.join(patterns)}): {ref} ({sha[:12]}) is not one. {gate.ASK_FOR_RC}. "
+        "A --no-qa batch run stays allowed on the protected branch",
+    )
+
+
 def _guard_batch(repo: str, ref: str, dry_run: bool, release_request: bool) -> bool:
-    """Refuses, when the protected verify.json sets `verify.batch_only`, a `ref` that is not the
-    tip of the protected branch, and (unless `dry_run`) a new run while a verify run of `repo` is
-    queued or running. A release request in that case is not refused: returns True when it must
-    wait (a run is in flight or release requests already wait), False when it may start now."""
+    """Refuses, when the protected verify.json sets `verify.batch_only`, a `ref` that is neither
+    the tip of the protected branch nor the tip of a `verify.release_branches` branch, and (unless
+    `dry_run`) a new run while a verify run of `repo` is queued or running. A release request in
+    that case is not refused: returns True when it must wait (a run is in flight or release
+    requests already wait), False when it may start now."""
     sha = git.resolve_commit(repo, ref)
     loaded = config.load(repo, sha)
     if not loaded.config.batch_only:
         return False
     repo = git.canonical_repo(repo)
     branch = loaded.ref.removeprefix("refs/heads/").removeprefix("refs/remotes/")
-    if sha != loaded.ref_sha:
+    patterns = loaded.config.release_branches
+    if sha != loaded.ref_sha and _release_branch(repo, ref, sha, patterns) is None:
+        extra = f" or of {', '.join(patterns)}" if patterns else ""
         die(
             f"{repo} verifies only joint batches on {branch}: {ref} ({sha[:12]}) is not its tip "
-            f"({loaded.ref_sha[:12]}). Run `qg lite` on the branch and merge it into {branch}; "
-            f"the batch is verified from {branch}'s tip"
+            f"({loaded.ref_sha[:12]}){extra}. Run `qg lite` on the branch and merge it into "
+            f"{branch}; the batch is verified from {branch}'s tip"
         )
     if dry_run:
         return False
@@ -781,10 +817,16 @@ def _queue_release(args: argparse.Namespace) -> int:
     if len(set(phases)) != len(phases):
         die("--phases names a phase twice")
     plans = _phase_plans(args.plan_dir, phases)
+    _guard_qa(args.repo, args.ref, "qg verify --release")
     repo = git.canonical_repo(args.repo)
     sha = git.resolve_commit(repo, args.ref)
     loaded = config.load(repo, sha)
     branch = loaded.ref.removeprefix("refs/heads/").removeprefix("refs/remotes/")
+    ticket_ref = loaded.ref
+    release_branch = _release_branch(repo, args.ref, sha, loaded.config.release_branches)
+    if release_branch is not None:
+        branch = release_branch
+        ticket_ref = f"refs/heads/{release_branch}"
     _phase_titles(repo, phases)
     texts = {}
     for (prd, phase), path in plans.items():
@@ -801,7 +843,7 @@ def _queue_release(args: argparse.Namespace) -> int:
             id=pending.new_ticket_id(),
             repo=repo,
             branch=branch,
-            ref=loaded.ref,
+            ref=ticket_ref,
             requester=args.label or os.getcwd(),
             phases=list(texts),
             plans=texts,
@@ -843,9 +885,13 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
 def _verify(args: argparse.Namespace) -> int:
     """Guards and queues one `qg verify`; see `cmd_verify`."""
+    if args.release:
+        _guard_qa(args.repo, args.ref, "qg verify --release")
     must_wait = _guard_batch(args.repo, args.ref, args.dry_run, args.release)
     if args.release:
         return _queue_release(args) if must_wait else cmd_release(args)
+    if args.prd and args.phase and not args.no_qa:
+        _guard_qa(args.repo, args.ref, "qg verify --prd --phase")
     if not args.feature:
         die("--feature is required")
     sha = git.resolve_commit(args.repo, args.ref)
@@ -1251,8 +1297,9 @@ def cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
-def _log_override(args: argparse.Namespace, repo: str, sha: str, tree: str) -> None:
-    """Appends the --unverified override to overrides.log and prints a loud warning."""
+def _log_override(args: argparse.Namespace, repo: str, sha: str, tree: str, order: str) -> None:
+    """Appends the --unverified override, with the operator's `order`, to overrides.log and prints
+    a loud warning."""
     runs = [r for r in queue.list_runs() if r.repo == repo and r.tree == tree]
     last = runs[-1] if runs else None
     blocking = report.open_findings(report.load_findings(last.id)) if last else []
@@ -1263,6 +1310,7 @@ def _log_override(args: argparse.Namespace, repo: str, sha: str, tree: str) -> N
         "tree": tree,
         "env": args.env,
         "reason": args.unverified,
+        "order": order,
         "last_run_id": last.id if last else None,
         "open_findings": [{"id": f.id, "severity": f.severity, "title": f.title} for f in blocking],
     }
@@ -1296,29 +1344,40 @@ class CleanMerge:
 
 
 def clean_merge(
-    repo: str, sha: str, env: str, policy: config.Policy
+    repo: str,
+    sha: str,
+    env: str,
+    policy: config.Policy,
+    accept: Callable[[RunState], bool] | None = None,
 ) -> tuple[CleanMerge | None, str]:
     """Returns the verified parent of merge commit `sha` and its run: a parent whose tree has a
     run satisfying `policy`, which the last `env` deploy does not already hold (unless that deploy
     is `sha` itself, checked again), when the tree of `sha` is git's clean automatic merge of both
-    parents. Else None and why, empty for a commit that is not a merge of exactly two parents."""
+    parents. The verified parent is the merged-in (second) one, or the first one only when the
+    second adds nothing beyond the last `env` deploy; only runs `accept` takes (all when None)
+    count. Else None and why, empty for a commit that is not a merge of exactly two parents."""
     parents = git.parents_of(repo, sha)
     if len(parents) != 2:
         return None, ""
+    first, second = parents
     last = deployed.get(repo, env)
     held = last["sha"] if last is not None and last["sha"] != sha else None
-    for verified in parents:
+    sides = [(second, first)]
+    if held is not None and git.is_ancestor(repo, second, held):
+        sides.append((first, second))
+    for verified, base in sides:
         if held is not None and git.is_ancestor(repo, verified, held):
             continue
-        run, reasons = report.best_run(repo, git.tree_of(repo, verified), policy)
+        run, reasons = report.best_run(repo, git.tree_of(repo, verified), policy, accept)
         if run is not None and not reasons:
             break
     else:
         return None, (
-            f"neither parent of merge {sha[:12]} has a run satisfying the {env} policy "
-            f"(a parent the last {env} deploy already holds does not count)"
+            f"merge {sha[:12]} has no verified side: its merged-in parent {second[:12]} has no "
+            f"run satisfying the {env} policy that the last {env} deploy does not already hold, "
+            f"and its first parent {first[:12]} counts only when the merged-in side adds nothing "
+            f"beyond the last {env} deploy; run the merge tree itself"
         )
-    base = parents[1] if verified == parents[0] else parents[0]
     if git.merged_tree(repo, base, verified) != git.tree_of(repo, sha):
         return None, (
             f"merge {sha[:12]} is not git's clean automatic merge of the verified parent "
@@ -1353,25 +1412,61 @@ def _passed(
     return 0
 
 
+def _forced(args: argparse.Namespace, repo: str, sha: str, tree: str, guarded: bool) -> int:
+    """Records an --unverified deploy in overrides.log and the deploy history; on a guarded env
+    (prod of a repository with `verify.release_branches`) it needs the operator's --order, else
+    it is refused into gate.log."""
+    order = args.order or ""
+    if guarded and not order:
+        gate.refuse(
+            repo,
+            f"qg check --env {args.env} --unverified",
+            sha,
+            f"a forced {args.env} deploy of {repo} needs the operator's order: add "
+            f'--order "<the operator\'s words>" to --unverified; without it, {gate.ASK_FOR_RC}',
+        )
+    _log_override(args, repo, sha, tree, order)
+    escapes.record_deploy(
+        escapes.Deploy(
+            repo,
+            args.env,
+            sha,
+            tree,
+            now_iso(),
+            escapes.UNVERIFIED,
+            reason=args.unverified,
+            order=order,
+        )
+    )
+    if guarded:
+        print(
+            f"forced deploy of {sha[:12]} by order of the operator: {order}\n"
+            f"{sha[:12]} must join the current RC: merge it into the open rc branch so the next "
+            "release verifies it, and note the deploy in the RC file",
+            file=sys.stderr,
+        )
+    return 0
+
+
 def cmd_check(args: argparse.Namespace) -> int:
     """Exits 0 only if the commit's tree, or a parent it is the clean merge of, is verified for
-    the env; --unverified logs an override."""
+    the env; --unverified logs an override. On prod of a repository with
+    `verify.release_branches` only a release run of a release branch counts."""
     sha = git.resolve_commit(args.repo, args.sha)
     repo = git.canonical_repo(args.repo)
     tree = git.tree_of(repo, sha)
-    if args.unverified:
-        _log_override(args, repo, sha, tree)
-        escapes.record_deploy(
-            escapes.Deploy(repo, args.env, sha, tree, now_iso(), escapes.UNVERIFIED)
-        )
-        return 0
     cfg = config.load(repo, sha).config
+    patterns = cfg.release_branches
+    guarded = args.env == gate.GUARDED_ENV and bool(patterns)
+    if args.unverified:
+        return _forced(args, repo, sha, tree, guarded)
     policy = cfg.policy(args.env)
-    run, reasons = report.best_run(repo, tree, policy)
+    accept = (lambda run: gate.accepted(run, patterns)) if guarded else None
+    run, reasons = report.best_run(repo, tree, policy, accept)
     if run is not None and not reasons:
         print(f"OK: run {run.id} satisfies the {args.env} policy for tree {tree[:12]}")
         return _passed(args, repo, sha, tree, run)
-    merge, why = clean_merge(repo, sha, args.env, policy) if run is None else (None, "")
+    merge, why = clean_merge(repo, sha, args.env, policy, accept) if run is None else (None, "")
     if merge is not None:
         print(
             f"OK: run {merge.run.id} satisfies the {args.env} policy for tree "
@@ -1395,7 +1490,15 @@ def cmd_check(args: argparse.Namespace) -> int:
     print(f"NOT VERIFIED for {args.env}: tree {tree[:12]} ({sha[:12]})")
     if run is not None:
         print(f"newest run: {run.id} ({run.status})")
-    for reason in [*reasons, *([why] if why else [])]:
+    said = [*reasons, *([why] if why else [])]
+    if guarded:
+        said.append(
+            f"{args.env} takes only a release run (qg verify --release) of a branch matching "
+            f"{', '.join(patterns)}, or the clean merge of such a run's tip; {gate.ASK_FOR_RC}"
+        )
+        if not args.dry_run:
+            gate.log(repo, f"qg check --env {args.env}", sha, "; ".join(said))
+    for reason in said:
         print(f"  - {reason}")
     if run is not None:
         _print_warnings(run)
@@ -1411,7 +1514,8 @@ def cmd_check(args: argparse.Namespace) -> int:
             f"{newest.simplified_ref.removeprefix('refs/heads/')} into {newest.branch} "
             "(fast-forward), then check the new tip"
         )
-    print(f'verify it with: qg verify --repo {repo} --env {args.env} --feature "<feature>"')
+    if not guarded:
+        print(f'verify it with: qg verify --repo {repo} --env {args.env} --feature "<feature>"')
     return 1
 
 
@@ -1897,6 +2001,12 @@ def cmd_board(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_ui(args: argparse.Namespace) -> int:
+    """Serves the local web UI on 127.0.0.1 until interrupted."""
+    ui.serve(args.port)
+    return 0
+
+
 def cmd_cycle_page(args: argparse.Namespace) -> int:
     """Rebuilds the page of the run's cycle and prints its path and the stored artifact URL."""
     run_id = queue.resolve(args.run)
@@ -2200,6 +2310,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--env", choices=config.ENVS, required=True)
     p.add_argument("--repo", default=".")
     p.add_argument("--unverified", metavar="REASON", help="skip the check and log an override")
+    p.add_argument(
+        "--order",
+        metavar="WORDS",
+        help="with --unverified: the operator's words ordering the forced deploy; required on "
+        "prod of a repository with verify.release_branches",
+    )
 
     p = command("deployed", cmd_deployed, "set the last-deployed record of a repo and env by hand")
     p.add_argument("sha")
@@ -2351,6 +2467,8 @@ def build_parser() -> argparse.ArgumentParser:
     command("disable", cmd_disable, "deactivate qg: the runner executes nothing new")
     command("runner", cmd_runner, "the daemon loop (systemd runs this)")
     command("board", cmd_board, "write the static HTML board of the last verdict per branch")
+    p = command("ui", cmd_ui, "serve the live web UI of projects, runs and nightlies on 127.0.0.1")
+    p.add_argument("--port", type=int, default=ui.DEFAULT_PORT, help="port (default: 8765)")
     command(
         "install-service", cmd_install_service, "install the systemd user unit; enables nothing"
     )

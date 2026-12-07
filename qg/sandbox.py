@@ -552,9 +552,10 @@ def start_container(sandbox: Sandbox, container: Container, log: Path, limit: in
 
 def restart_container(sandbox: Sandbox, container: Container, log: Path, limit: int) -> None:
     """Restarts this lane's copy of a verify.json container and waits until it answers again."""
+    name = sandbox.container_name(container.name)
     port = sandbox.container_port(container.name)
     _run(
-        ["docker", "restart", sandbox.container_name(container.name)],
+        ["docker", "restart", name],
         cwd=sandbox.src,
         env=sandbox.env,
         log=log,
@@ -566,6 +567,7 @@ def restart_container(sandbox: Sandbox, container: Container, log: Path, limit: 
         if time.monotonic() > deadline:
             die(f"{container.name} not ready {CONTAINER_READY_SECONDS}s after its restart")
         time.sleep(1)
+    _refuse_exposed(container, name, [sandbox.container_port(key) for key in container.port_keys])
 
 
 def start_lane(sandbox: Sandbox, cfg: Config, log: Path, limit: int) -> None:

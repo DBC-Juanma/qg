@@ -373,7 +373,8 @@ def _command(claude: Path, prompt: str, mcp: Path, src: Path) -> list[str]:
         "--max-budget-usd",
         f"{MAX_COST_USD:g}",
         "--output-format",
-        "json",
+        "stream-json",
+        "--verbose",
         "--restricted",
         "--strict-mcp-config",
         f"--mcp-config={mcp}",
@@ -419,7 +420,13 @@ def _ask(
     try:
         run = qa.retry_on_usage_limit(
             lambda seconds, _resumed: qa.run_agent(
-                command, cwd=root, env=base_env(), out=output, err=errors, timeout=seconds
+                command,
+                cwd=root,
+                env=base_env(),
+                out=output,
+                err=errors,
+                timeout=seconds,
+                ledger=paths.usage_file(run_id, "qa"),
             ),
             home=home,
             budget=budget,

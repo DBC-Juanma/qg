@@ -4,22 +4,26 @@ part's findings; what it confirms goes to the queue, what it refutes only to the
 part goes to the ledger so no later night reads it again. Nothing is capped but the time a hung
 agent or audit may take: reaching it fails the audit in the security lens, which runs first, and
 defers the parts every other lens has left to the next night, whose audit starts from the same
-base while it is at most CARRY_DAYS old."""
+base while it is at most CARRY_DAYS old. A lens reads AUDIT_WORKERS parts at once."""
 
 import fnmatch
 import json
 import re
 import shutil
 import tempfile
+import threading
 import time
 import urllib.request
+from collections import deque
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from qg import agent as agents
-from qg import backlog, config, git, jail, languages, paths, proc, queue, redact
+from qg import backlog, config, git, jail, languages, ledger, paths, proc, queue, redact, usage
 from qg.config import Config
 from qg.sandbox import Sandbox, base_env
 from qg.util import atomic_write, fill, now_iso
@@ -35,7 +39,10 @@ CHUNK_FILES = 25
 CHUNK_LINES = 3000
 REFUTE_BATCH = 8
 AGENT_MINUTES = 30
+AUDIT_WORKERS = 4
 READ_ATTEMPTS = 3
+RETRY_FILES = 3
+SECURITY_UNREAD_NIGHTS = 2
 NUMBERED = re.compile(r"^\s*(\d+)\t(.*)$", re.MULTILINE)
 READ_LINE_CHARS = 2000
 FOLD_CHARS = 1000
@@ -87,6 +94,9 @@ BASIS_LENSES = ("architecture", "practices")
 GENERIC = "generic"
 DOCUMENTED = re.compile(r"^documented: (\S+):(\d+)$")
 CARRY_DAYS = 7
+SHARED = threading.Lock()
+LOGIN = threading.Lock()
+WORKER = threading.local()
 LENS_SUFFIXES = {
     "architecture": SOURCE_SUFFIXES,
     "practices": SOURCE_SUFFIXES,
@@ -109,6 +119,18 @@ class NoFindings(UnitFailure):
 
     def __init__(self, text: str, cost: float) -> None:
         super().__init__(text)
+        self.cost = cost
+
+
+class Unread(UnitFailure):
+    """A lens left lines of a unit unread after READ_ATTEMPTS rounds: `left` names them per file
+    (`file lines a-b; ...`), `cost` is what the rounds cost. The unit is kept in the ledger as
+    unread and read first the next night; the audit does not fail on it, unless the security lens
+    first left it unread SECURITY_UNREAD_NIGHTS nights or more before."""
+
+    def __init__(self, text: str, left: str, cost: float) -> None:
+        super().__init__(text)
+        self.left = left
         self.cost = cost
 
 
@@ -525,42 +547,90 @@ def units(repo: str, base: str, sha: str, files: list[str]) -> tuple[list[Unit],
     return found, no_code
 
 
-def ledger_file(repo: str) -> Path:
-    """Returns the ledger of the canonical repository path `repo`: the units its lenses finished."""
-    return paths.AUDIT_LEDGER / backlog.store(repo).name
-
-
 def audited(repo: str, lens: str) -> set[tuple[str, str]]:
-    """Returns the (commit, file) pairs of `repo` that the lens finished in a recorded unit."""
-    target = ledger_file(repo)
-    if not target.is_file():
-        return set()
+    """Returns the (commit, file) pairs of `repo` that the lens finished in a recorded unit; a
+    unit recorded as unread finished none."""
     return {
         (entry["commit"], name)
-        for entry in json.loads(target.read_text())
-        if entry["lens"] == lens
+        for entry in ledger.entries(repo)
+        if entry["lens"] == lens and "unread" not in entry
         for name in entry["files"]
+    }
+
+
+def _entry(lens: str, unit: Unit, run_id: str) -> dict[str, Any]:
+    """Returns the ledger entry of `unit` read by the lens in run `run_id`."""
+    return {
+        "lens": lens,
+        "commit": unit.sha,
+        "subject": unit.subject,
+        "part": unit.part,
+        "parts": unit.parts,
+        "files": list(unit.files),
+        "run_id": run_id,
+        "when": now_iso(),
     }
 
 
 def record(repo: str, lens: str, unit: Unit, run_id: str) -> None:
     """Adds to the ledger of `repo` a unit the lens finished: every line read, every finding
     judged, what the refuter confirmed queued."""
-    target = ledger_file(repo)
-    entries = json.loads(target.read_text()) if target.is_file() else []
-    entries.append(
-        {
-            "lens": lens,
-            "commit": unit.sha,
-            "part": unit.part,
-            "parts": unit.parts,
-            "files": list(unit.files),
-            "run_id": run_id,
-            "when": now_iso(),
-        }
-    )
-    target.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write(target, json.dumps(entries, indent=2, ensure_ascii=False) + "\n")
+    ledger.write(repo, [*ledger.entries(repo), _entry(lens, unit, run_id)])
+
+
+def _same(entry: dict[str, Any], lens: str, sha: str, part: int) -> bool:
+    """Tells whether a ledger entry is about part `part` of commit `sha` read by the lens."""
+    return (entry["lens"], entry["commit"], entry["part"]) == (lens, sha, part)
+
+
+def record_unread(repo: str, lens: str, unit: Unit, run_id: str, left: str) -> int:
+    """Keeps in the ledger of `repo` a unit the lens left unread, with the lines `left` unread:
+    it replaces the unit's earlier unread entry and keeps the night it was first left unread.
+    Returns how many nights ago that was, in whole days rounded."""
+    entries = ledger.entries(repo)
+    earlier = [e for e in entries if "unread" in e and _same(e, lens, unit.sha, unit.part)]
+    entry = _entry(lens, unit, run_id)
+    since = earlier[0]["since"] if earlier else entry["when"]
+    kept = [e for e in entries if e not in earlier]
+    ledger.write(repo, [*kept, entry | {"unread": left, "since": since}])
+    elapsed = datetime.fromisoformat(entry["when"]) - datetime.fromisoformat(since)
+    return round(elapsed.total_seconds() / 86400)
+
+
+def carried(repo: str, lens: str, usable: Callable[[str], bool]) -> tuple[list[Unit], list[str]]:
+    """Returns the units the lens left unread on earlier nights, oldest first, holding only their
+    files that `usable` keeps at tonight's tip, and what it dropped: a file it does not keep
+    leaves the unread entry, a part left with none leaves the ledger, each named for tonight's
+    report."""
+    entries = ledger.entries(repo)
+    found: list[Unit] = []
+    gone: list[str] = []
+    for entry in ledger.outstanding(repo):
+        if entry["lens"] != lens:
+            continue
+        files = [name for name in entry["files"] if usable(name)]
+        dropped = [name for name in entry["files"] if name not in files]
+        if dropped:
+            gone.append(
+                f"the {lens} lens's unread {entry['commit'][:9]} part {entry['part']}: "
+                f"{', '.join(dropped)} no longer at the tip"
+            )
+            at = entries.index(entry)
+            entries[at : at + 1] = [entry | {"files": files}] if files else []
+        if files:
+            found.append(
+                Unit(
+                    entry["commit"],
+                    entry["subject"],
+                    tuple(files),
+                    (),
+                    entry["part"],
+                    entry["parts"],
+                )
+            )
+    if gone:
+        ledger.write(repo, entries)
+    return found, gone
 
 
 def pending(found: list[Unit], done: set[tuple[str, str]]) -> list[Unit]:
@@ -606,14 +676,11 @@ class Reads:
 
 
 def lines_read(output: Path, src: Path) -> Reads:
-    """Returns what the agent's successful Read calls returned, from its verbose JSON output. A
+    """Returns what the agent's successful Read calls returned, from its streamed output. A
     missing or unreadable output fails the audit."""
-    try:
-        events = json.loads(output.read_text())
-    except (OSError, ValueError) as exc:
-        raise AuditFailure(f"{output.name} is not a readable verbose output: {exc}") from exc
-    if not isinstance(events, list):
-        raise AuditFailure(f"{output.name} holds no message list: was the agent run verbose?")
+    events = usage.events(output)
+    if not events:
+        raise AuditFailure(f"{output.name} is not a readable streamed output")
     blocks = [
         block
         for event in events
@@ -686,11 +753,12 @@ def fold_long_lines(src: Path, files: tuple[str, ...]) -> str:
 
 
 def unread_ranges(
-    src: Path, files: tuple[str, ...], reads: Reads, folded: bool = False
+    src: Path, files: tuple[str, ...], reads: Reads, folded: frozenset[str] = frozenset()
 ) -> dict[str, str]:
     """Returns, per file not read to its last line, its unread line ranges as `a-b, c-d`: a line
-    counts once a Read showed it whole, or, at READ_LINE_CHARS or more, when `folded` (its folded
-    copy was read to the end); an image or PDF counts once opened."""
+    counts once a Read showed it whole, or, at READ_LINE_CHARS or more, when its file is in
+    `folded` (the folded copy of its long lines was read to the end); an image or PDF counts
+    once opened."""
     missing = {}
     for name in files:
         lines = file_lines(src, name)
@@ -701,7 +769,8 @@ def unread_ranges(
         seen = reads.lines.get(name, {})
         gaps: list[list[int]] = []
         for number, line in enumerate(lines, 1):
-            if seen.get(number, -1) >= len(line) or (folded and len(line) >= READ_LINE_CHARS):
+            long = name in folded and len(line) >= READ_LINE_CHARS
+            if seen.get(number, -1) >= len(line) or long:
                 continue
             if gaps and gaps[-1][1] == number - 1:
                 gaps[-1][1] = number
@@ -720,19 +789,21 @@ def _agent(
     out_dir: Path,
     readable: tuple[Path, ...],
     deadline: float,
-    verbose: bool = False,
     model: str = "opus",
 ) -> agents.AgentResult:
     """Runs one uncapped, read-only audit agent on `model` for at most AGENT_MINUTES or what the
-    audit has left, with the login renewed to cover it; fails the audit when its run cannot be
-    trusted."""
+    audit has left, with the login renewed to cover it, one renewal at a time, in the HOME of
+    the worker running it; fails the audit when its run cannot be trusted."""
     limit = min(AGENT_MINUTES * 60, _remaining(deadline))
     valid = limit + jail.LOGIN_MARGIN_SECONDS
-    jail.ensure_login(jail.claude_binary(), base_env(), valid)
+    with LOGIN:
+        jail.ensure_login(jail.claude_binary(), base_env(), valid)
+    slot = getattr(WORKER, "slot", None)
     result = agents.confined(
         box,
         prompt,
         name=name,
+        stage="simplify",
         tools=LENS_TOOLS,
         edits=False,
         max_turns=None,
@@ -741,9 +812,9 @@ def _agent(
         limit=limit,
         needed=valid,
         readable=readable,
-        verbose=verbose,
         retry_on_limit=True,
         model=model,
+        home=None if slot is None else paths.simplify_home(box.run_id) / f"audit-{slot}",
     )
     if result.problems and time.monotonic() >= deadline:
         raise OutOfTime(f"the audit ran out of its time limit during {name}")
@@ -832,7 +903,6 @@ def _review(
         out_dir=lens_dir,
         readable=(udir,),
         deadline=deadline,
-        verbose=True,
         model=LENS_MODEL,
     )
     try:
@@ -843,6 +913,19 @@ def _review(
     whole = not folded or not unread_ranges(udir, (long.name,), lines_read(agent.output, udir))
     found = [{**finding, "commit": unit.sha} for finding in findings]
     return found, read, whole, agent.cost_usd or 0.0
+
+
+def retry_groups(unit: Unit, gaps: dict[str, str]) -> list[Unit]:
+    """Returns what one round of `unit` reads: the whole unit while nothing was read yet (no
+    `gaps`), else its files still unread in its order, RETRY_FILES per group, each group with
+    only its own diff and none of the commit's other files."""
+    if not gaps:
+        return [unit]
+    left = [name for name in unit.files if name in gaps]
+    return [
+        replace(unit, files=tuple(left[at : at + RETRY_FILES]), others=())
+        for at in range(0, len(left), RETRY_FILES)
+    ]
 
 
 def _read_unit(
@@ -856,42 +939,53 @@ def _read_unit(
     deadline: float,
 ) -> tuple[list[dict], float]:
     """Runs the lens over one unit until qg has seen it read every line of every file, at most
-    READ_ATTEMPTS runs; returns its findings deduplicated by file, rule and symbol, most severe
-    first, and the cost. An attempt that left no valid findings file is a run whose reads do not
-    count; a line still unread, or no attempt with a valid file, fails the unit."""
+    READ_ATTEMPTS rounds: the first runs one agent on the whole unit, each later one an agent
+    per RETRY_FILES files still unread (`retry_groups`). Returns its findings deduplicated by
+    file, rule and symbol, most severe first, and the cost. An agent that left no valid findings
+    file is a run whose reads do not count; no round with a valid file fails the unit, a line
+    still unread after the last round raises Unread."""
     findings: list[dict] = []
     spent = 0.0
     read = Reads({}, set())
-    folded = False
+    folded: frozenset[str] = frozenset()
     gaps: dict[str, str] = {}
     failed: NoFindings | None = None
     reviewed = False
     for attempt in range(READ_ATTEMPTS):
-        name = f"{index:02d}" + (f"-again{attempt}" if attempt else "")
-        try:
-            said, seen, whole, cost = _review(
-                box, adir, lens, name, unit, hits, known, deadline, gaps
+        groups = retry_groups(unit, gaps)
+        for number, group in enumerate(groups):
+            name = (
+                f"{index:02d}"
+                + (f"-again{attempt}" if attempt else "")
+                + (f"-{number}" if len(groups) > 1 else "")
             )
-        except NoFindings as exc:
-            spent += exc.cost
-            failed = exc
-            continue
-        reviewed = True
-        folded = folded or whole
-        findings += said
-        spent += cost
-        merge_reads(read, seen)
-        gaps = unread_ranges(box.src, unit.files, read, folded)
-        if not gaps:
-            break
+            try:
+                said, seen, whole, cost = _review(
+                    box, adir, lens, name, group, hits, known, deadline, gaps
+                )
+            except NoFindings as exc:
+                spent += exc.cost
+                failed = exc
+                continue
+            reviewed = True
+            folded |= set(group.files) if whole else set()
+            findings += said
+            spent += cost
+            merge_reads(read, seen)
+        if reviewed:
+            gaps = unread_ranges(box.src, unit.files, read, folded)
+            if not gaps:
+                break
     if not reviewed:
         assert failed is not None
         raise failed
     if gaps:
         left = "; ".join(f"{file} lines {ranges}" for file, ranges in gaps.items())
-        raise UnitFailure(
+        raise Unread(
             f"the {lens} lens left {unit.sha[:9]} part {unit.part} unread after "
-            f"{READ_ATTEMPTS} runs: {left}"
+            f"{READ_ATTEMPTS} rounds: {left}",
+            left,
+            spent,
         )
     findings.sort(key=lambda found: SEVERITIES.index(found["severity"]))
     kept: dict[tuple[str, str, str], dict] = {}
@@ -909,55 +1003,111 @@ def _audit_lens(
     deadline: float,
     secrets: tuple[str, ...],
 ) -> tuple[dict[str, Any], float, list[str]]:
-    """Runs the lens over the units of `todo`, oldest first, one at a time: reads it whole, has
-    the refuter judge its findings that are neither queued nor judged earlier this run, queues
-    what it confirms and records the unit in the ledger once each of them has a verdict; returns
-    the lens's part of audit.json, the cost and why each unit it could not finish failed, those
-    units left out of the ledger. Running out of time fails the security lens; any other lens
-    stops and counts the unit it was on and the ones after it as deferred, and treats any other
-    failure of one unit, such as an untrusted agent run, as that unit's alone. A Claude account
-    that cannot run the agent (AccountFailure) waits for the rotator to swap another login in,
-    then the same unit runs again; when none comes before the deadline, every lens stops the
-    same way, its unit and the rest deferred, and the failure is kept in `said["account"]`."""
+    """Runs the lens over the units of `todo` on AUDIT_WORKERS workers at once, each taking the
+    oldest unit not yet started: reads it whole, has the refuter judge its findings that are
+    neither queued nor judged earlier this run, queues what it confirms and records the unit in
+    the ledger once each of them has a verdict; returns the lens's part of audit.json, the cost
+    and why each unit it could not finish failed, those units left out of the ledger. A unit
+    left unread (Unread) is kept in the ledger as unread and named in `said["unread"]`, or among
+    the units it could not finish when the security lens first left it unread
+    SECURITY_UNREAD_NIGHTS nights or more before. Running
+    out of time fails the security lens; any other lens stops starting units and counts every
+    unit not ended as deferred, and treats any other failure of one unit, such as an untrusted
+    agent run, as that unit's alone. A Claude account that cannot run the agent
+    (AccountFailure) waits for the rotator to swap in another login than the one the unit
+    started with, then the same unit runs again; when none comes before the deadline, the lens
+    stops the same way and the failure is kept in `said["account"]`."""
     said: dict[str, Any] = {
         "queued": [],
         "known": 0,
         "refuted": [],
         "unverified": [],
+        "unread": [],
         "deferred": 0,
     }
     judged: set[str] = set()
-    spent = 0.0
+    waiting = deque(enumerate(todo))
+    ended: list[float] = []
     unfinished: list[str] = []
-    index = 0
-    limited = 0
-    while index < len(todo):
-        unit = todo[index]
+    stop: list[str] = []
+    lock = threading.Lock()
+
+    def take() -> tuple[int, Unit] | None:
+        """Returns the next unit to read, None once the lens stopped or none is left."""
+        with lock:
+            return None if stop or not waiting else waiting.popleft()
+
+    def read(index: int, unit: Unit) -> None:
+        """Reads one unit until it ends, failed or not, or the lens has to stop."""
+        limited = 0
+        while True:
+            token = jail.live_token()
+            try:
+                cost = _audit_unit(
+                    box, adir, lens, index, unit, hits, deadline, secrets, said, judged
+                )
+            except Unread as exc:
+                with SHARED:
+                    nights = record_unread(box.repo, lens, unit, box.run_id, exc.left)
+                stale = lens == SECURITY and nights >= SECURITY_UNREAD_NIGHTS
+                with lock:
+                    if stale:
+                        unfinished.append(f"{exc} (unread for {nights} nights)")
+                    else:
+                        said["unread"].append(str(exc))
+                    ended.append(exc.cost)
+                return
+            except UnitFailure as exc:
+                with lock:
+                    unfinished.append(str(exc))
+                    ended.append(0.0)
+                return
+            except OutOfTime:
+                if lens == SECURITY:
+                    raise
+                with lock:
+                    stop.append("")
+                return
+            except AuditFailure as exc:
+                if lens == SECURITY:
+                    raise
+                with lock:
+                    unfinished.append(f"the {lens} lens on {unit.sha[:9]} part {unit.part}: {exc}")
+                    ended.append(0.0)
+                return
+            except proc.AccountFailure as exc:
+                if jail.wait_for_new_login(token, deadline - time.monotonic()):
+                    limited += 1
+                    _set_aside(adir, lens, index, limited)
+                    continue
+                with lock:
+                    stop.append(str(exc))
+                return
+            with lock:
+                ended.append(cost)
+            return
+
+    def work(slot: int) -> None:
+        """Reads units in worker `slot`'s own HOME until none is left; any failure that escapes
+        stops the other workers before it fails the lens."""
+        WORKER.slot = slot
         try:
-            spent += _audit_unit(
-                box, adir, lens, index, unit, hits, deadline, secrets, said, judged
-            )
-        except UnitFailure as exc:
-            unfinished.append(str(exc))
-        except OutOfTime:
-            if lens == SECURITY:
-                raise
-            said["deferred"] = len(todo) - index
-            break
-        except AuditFailure as exc:
-            if lens == SECURITY:
-                raise
-            unfinished.append(f"the {lens} lens on {unit.sha[:9]} part {unit.part}: {exc}")
-        except proc.AccountFailure as exc:
-            if jail.wait_for_new_login(jail.live_token(), deadline - time.monotonic()):
-                limited += 1
-                _set_aside(adir, lens, index, limited)
-                continue
-            said["deferred"] = len(todo) - index
-            said["account"] = str(exc)
-            break
-        index += 1
-    return said, spent, unfinished
+            while (job := take()) is not None:
+                read(*job)
+        except BaseException:
+            with lock:
+                stop.append("")
+            raise
+
+    with ThreadPoolExecutor(AUDIT_WORKERS, thread_name_prefix=f"audit-{lens}") as pool:
+        workers = [pool.submit(work, slot) for slot in range(min(AUDIT_WORKERS, len(todo)))]
+    for worker in workers:
+        worker.result()
+    said["deferred"] = len(todo) - len(ended)
+    account = next((why for why in stop if why), "")
+    if account:
+        said["account"] = account
+    return said, sum(ended), unfinished
 
 
 def _stopped(count: int, account: str) -> dict[str, Any]:
@@ -968,6 +1118,7 @@ def _stopped(count: int, account: str) -> dict[str, Any]:
         "known": 0,
         "refuted": [],
         "unverified": [],
+        "unread": [],
         "deferred": count,
         "account": account,
     }
@@ -987,25 +1138,25 @@ def _audit_unit(
 ) -> float:
     """Reads one unit, has the refuter judge its fresh findings, queues what it confirms, adds
     the outcome to `said` and the judged keys to `judged`, and records the unit in the ledger
-    when every finding has a verdict; returns the cost."""
-    items = backlog.load(box.repo)
+    when every finding has a verdict; returns the cost. The queue, the ledger, `said` and
+    `judged` are touched under SHARED, the agents run outside it."""
+    with SHARED:
+        items = backlog.load(box.repo)
     found, spent = _read_unit(
         box, adir, lens, index, unit, hits, known_block(items, lens), deadline
     )
     keys = {item.key for item in items if item.key}
-    said["known"] += sum(finding_key(lens, one) in keys for one in found)
-    fresh = [one for one in found if finding_key(lens, one) not in keys | judged]
+    with SHARED:
+        said["known"] += sum(finding_key(lens, one) in keys for one in found)
+        fresh = [one for one in found if finding_key(lens, one) not in keys | judged]
     verdicts, cost = _refute(box, adir, lens, f"{index:02d}", fresh, deadline)
     spent += cost
-    judged |= {finding_key(lens, fresh[i]) for i in verdicts}
     confirmed = [
         queue_item(lens, one, verdicts[i]["severity"], secrets)
         for i, one in enumerate(fresh)
         if verdicts.get(i, {}).get("verdict") == CONFIRMED
     ]
-    added = backlog.ingest_audit(box.repo, box.run_id, box.sha, confirmed)
-    said["queued"] += [f"[{item.id}] {item.text}" for item in added]
-    said["refuted"] += [
+    refuted = [
         redact.clean(f"{one['file']}:{one['line']} {one['title']}; {verdicts[i]['why']}", secrets)
         for i, one in enumerate(fresh)
         if verdicts.get(i, {}).get("verdict") == REFUTED
@@ -1015,9 +1166,14 @@ def _audit_unit(
         for i, one in enumerate(fresh)
         if i not in verdicts
     ]
-    said["unverified"] += unjudged
-    if not unjudged:
-        record(box.repo, lens, unit, box.run_id)
+    with SHARED:
+        judged |= {finding_key(lens, fresh[i]) for i in verdicts}
+        added = backlog.ingest_audit(box.repo, box.run_id, box.sha, confirmed)
+        said["queued"] += [f"[{item.id}] {item.text}" for item in added]
+        said["refuted"] += refuted
+        said["unverified"] += unjudged
+        if not unjudged:
+            record(box.repo, lens, unit, box.run_id)
     return spent
 
 
@@ -1157,11 +1313,16 @@ def audit_start(repo: str, base: str) -> str:
 def run(
     box: Sandbox, cfg: Config, base: str, files: list[str], secrets: tuple[str, ...]
 ) -> Audited:
-    """Runs the tools, then each lens, security first, unit by unit over the files it reads of
-    base..sha, the units its ledger records left out; queues what the refuter confirms as each
-    unit ends and writes audit/audit.json for the report, then fails naming every unit a lens
-    could not finish. When no account was left before the time limit, the lenses after it defer
-    all of theirs, and the audit fails so the run goes on to its other stages."""
+    """Runs the tools, then each lens, security first, AUDIT_WORKERS units at a time over the
+    files it reads of base..sha, the units its ledger records left out; queues what the refuter
+    confirms as each unit ends and writes audit/audit.json for the report, then fails naming
+    every unit a lens could not finish. Each lens first reads the parts it left unread on
+    earlier nights (`carried`), whatever the range; a part left unread tonight stays in the
+    ledger for the next night, is listed in audit.json's `unread` with every earlier one not
+    read yet, and does not fail the audit, unless it is a security part first left unread
+    SECURITY_UNREAD_NIGHTS nights or more before. When no account was left before the time
+    limit, the lenses after it defer all of theirs, and the audit fails so the run goes on to its
+    other stages."""
     assert cfg.audit is not None
     deadline = time.monotonic() + cfg.audit.time_limit_minutes * 60
     adir = paths.audit_dir(box.run_id)
@@ -1194,13 +1355,24 @@ def run(
     }
     notes = []
     failures: list[str] = []
+    gone: list[str] = []
     account = ""
+
+    def usable(name: str) -> bool:
+        """Tells whether a file of an earlier night's unread part is still one tonight reads."""
+        return _inside(box.src, name) and name not in left_out and name not in jail.MASKED
+
     for lens in sorted(cfg.audit.lenses, key=lambda name: name != SECURITY):
         suffixes = LENS_SUFFIXES.get(lens)
         if suffixes not in by_suffix:
             by_suffix[suffixes] = units(box.repo, base, box.sha, lens_files(lens, files))[0]
         mine = by_suffix[suffixes]
-        todo = pending(mine, audited(box.repo, lens))
+        fresh = pending(mine, audited(box.repo, lens))
+        with SHARED:
+            again, dropped = carried(box.repo, lens, usable)
+        gone += dropped
+        held = {(unit.sha, name) for unit in again for name in unit.files}
+        todo = again + pending(fresh, held)
         if account:
             said, cost, unfinished = _stopped(len(todo), account), 0.0, []
         else:
@@ -1208,15 +1380,23 @@ def run(
         account = said.get("account", "")
         spent += cost
         failures += unfinished
-        said |= {"read": len(todo) - said["deferred"], "earlier": len(mine) - len(todo)}
+        said |= {
+            "read": len(todo) - said["deferred"] - len(said["unread"]) - len(unfinished),
+            "earlier": len(mine) - len(fresh),
+            "carried": len(again),
+        }
         report["lenses"][lens] = said
         notes.append(
             f"{lens}: {said['read']} part(s) read, {said['earlier']} audited before, "
             f"{len(said['queued'])} queued, {len(said['refuted'])} refuted"
+            + (f", {len(again)} carried from earlier nights" if again else "")
             + (f", {len(said['unverified'])} unverified" if said["unverified"] else "")
+            + (f", {len(said['unread'])} left unread" if said["unread"] else "")
             + (f", {said['deferred']} deferred to the next night" if said["deferred"] else "")
         )
     report["deferred"] = sum(said["deferred"] for said in report["lenses"].values())
+    report["unread"] = ledger.outstanding(box.repo)
+    report["gone"] = gone
     report["cost_usd"] = round(spent, 2)
     atomic_write(adir / "audit.json", json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     if account:
@@ -1230,4 +1410,10 @@ def run(
     if skipped:
         scope += f", {len(skipped)} file(s) left out by {IGNORE_FILE}"
     tools = f"{len(hits)} tool hit(s) on {len(files)} file(s)"
-    return Audited(f"audit: {scope}; {'; '.join(notes)}; {tools}; ${spent:.2f}", spent)
+    unread = (
+        [f"{len(report['unread'])} part(s) unread, read first the next night"]
+        if report["unread"]
+        else []
+    )
+    said = "; ".join([scope, *notes, *unread, *gone, tools, f"${spent:.2f}"])
+    return Audited(f"audit: {said}", spent)

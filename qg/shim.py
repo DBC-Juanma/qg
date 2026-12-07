@@ -77,7 +77,7 @@ def phase_of_cycle(cycle: str) -> str:
     if ":" in cycle:
         return cycle
     found = cycles.load(cycles.resolve(cycle))
-    if found.prd == "RELEASE":
+    if found.prd == cycles.RELEASE_PRD:
         die(f"cycle {found.id} is a release run's own cycle: resoluto has no such cycle")
     if not found.prd or not found.phase:
         die(

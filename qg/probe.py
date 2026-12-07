@@ -310,7 +310,13 @@ def _agent(
     try:
         run = qa.retry_on_usage_limit(
             lambda left, _resumed: qa.run_agent(
-                command, cwd=src, env=base_env(), out=output, err=errors, timeout=left
+                command,
+                cwd=src,
+                env=base_env(),
+                out=output,
+                err=errors,
+                timeout=left,
+                ledger=paths.usage_file(run_id, "qa"),
             ),
             home=home,
             budget=seconds,

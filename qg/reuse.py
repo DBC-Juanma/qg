@@ -258,7 +258,7 @@ def qa_problems(source: RunState, request: Request, cfg: Config, new_plan: str) 
     ):
         return ["it ran under another QA configuration or plan"]
     return phase_scope.carried_problems(
-        source, origin.request.base, request.cycle, request.sha, new_plan
+        source, origin.request.base, request.cycle, request.sha, new_plan, cfg.phase_branches
     )
 
 

@@ -388,6 +388,8 @@ class Config:
     audit: Audit | None = None
     rules: Rules | None = None
     batch_only: bool = False
+    release_branches: tuple[str, ...] = ()
+    phase_branches: tuple[str, ...] = ()
     battery: Battery | None = None
 
     def configured(self, stage: str) -> bool:
@@ -831,11 +833,36 @@ def _lite(reader: Reader, raw: Any, affected: Affected) -> Lite:
     )
 
 
+VERIFY_KEYS = ("batch_only", "release_branches", "phase_branches")
+
+
 def _batch_only(reader: Reader, raw: Any) -> bool:
     """Validates the top-level `verify` section: `batch_only` makes `qg verify` take only the
     tip of the protected branch, one run at a time."""
-    section = reader.mapping(raw, "verify", optional=("batch_only",))
+    section = reader.mapping(raw, "verify", optional=VERIFY_KEYS)
     return reader.flag(section.get("batch_only", False), "verify.batch_only")
+
+
+def _release_branches(reader: Reader, raw: Any) -> tuple[str, ...]:
+    """Validates `verify.release_branches`: fnmatch globs of the local branches that a batch-only
+    repository also verifies; returns them, empty when absent."""
+    section = reader.mapping(raw, "verify", optional=VERIFY_KEYS)
+    return reader.texts(section.get("release_branches", []), "verify.release_branches")
+
+
+def _phase_branches(reader: Reader, raw: Any) -> tuple[str, ...]:
+    """Validates `verify.phase_branches`: regexes with a `prd` group that name a PRD in a commit
+    subject; returns them, empty when absent."""
+    section = reader.mapping(raw, "verify", optional=VERIFY_KEYS)
+    forms = reader.texts(section.get("phase_branches", []), "verify.phase_branches")
+    for index, form in enumerate(forms):
+        try:
+            groups = re.compile(form).groupindex
+        except re.error as exc:
+            reader.fail(f"verify.phase_branches[{index}]", f"not a regex: {exc}")
+        if "prd" not in groups:
+            reader.fail(f"verify.phase_branches[{index}]", "needs a (?P<prd>...) group")
+    return forms
 
 
 def _audit(reader: Reader, raw: Any) -> Audit:
@@ -1259,6 +1286,8 @@ def parse(raw: Any, source: str) -> Config:
         audit=_audit(reader, top["audit"]) if "audit" in top else None,
         rules=_rules(reader, top["rules"]) if "rules" in top else None,
         batch_only=_batch_only(reader, top.get("verify", {})),
+        release_branches=_release_branches(reader, top.get("verify", {})),
+        phase_branches=_phase_branches(reader, top.get("verify", {})),
         battery=battery,
     )
     for env, policy in deploy.items():

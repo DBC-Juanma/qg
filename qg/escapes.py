@@ -29,7 +29,8 @@ class Deploy:
     """One deploy of a repo to an env: what was released, how qg let it through and, for a
     verified one, what its run still said (`said_of`), the open findings (acknowledged P1s
     included) and the warnings. `backfilled` marks one read from a closed
-    cycle before the history existed; its notes are those of the run when it was read."""
+    cycle before the history existed; its notes are those of the run when it was read. An
+    unverified (forced) one keeps the `reason` given and the operator's `order`."""
 
     repo: str
     env: str
@@ -42,6 +43,8 @@ class Deploy:
     open: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     backfilled: bool = False
+    reason: str = ""
+    order: str = ""
 
 
 @dataclass(frozen=True)
@@ -266,6 +269,11 @@ def summary(days: int = WINDOW_DAYS, now: datetime | None = None) -> str:
                 hit = sum(1 for d in needing.values() if said(d) == verdict)
                 total = sum(1 for d in window if said(d) == verdict)
                 lines.append(f"  after a {verdict} verdict: {_share(hit, total)}")
+        for forced in (d for d in window if d.how == UNVERIFIED and d.order):
+            lines.append(
+                f"  forced {forced.at[:10]} {forced.sha[:9]}: {forced.reason} "
+                f"[order: {forced.order}]"
+            )
         if caught:
             causes = ", ".join(f"{c} {sum(1 for e, _ in caught if e.cause == c)}" for c in CAUSES)
             lines.append(f"  causes: {causes}")

@@ -17,6 +17,7 @@ from qg import (
     git,
     inplace,
     mutants,
+    nightly,
     ownership,
     paths,
     peaks,
@@ -35,6 +36,7 @@ from qg import (
     stack,
     stages,
     topics,
+    usage,
     verifier,
 )
 from qg.config import Config
@@ -64,6 +66,21 @@ def _begin(run_id: str, name: str) -> None:
     queue.update(run_id, apply)
 
 
+def _spent(run_id: str, name: str, stage: StageState) -> None:
+    """Sets on `stage` what the Claude runs of stage `name` spent, from its ledger; a stage with
+    no ledger (no Claude run, or reused) keeps what it holds."""
+    spent = usage.total(paths.usage_file(run_id, name))
+    if spent is None:
+        return
+    stage.cost_usd = spent.cost_usd
+    stage.turns = spent.turns
+    stage.input_tokens = spent.tokens["input_tokens"]
+    stage.output_tokens = spent.tokens["output_tokens"]
+    stage.cache_creation_input_tokens = spent.tokens["cache_creation_input_tokens"]
+    stage.cache_read_input_tokens = spent.tokens["cache_read_input_tokens"]
+    stage.partial = spent.partial
+
+
 def _end(
     run_id: str,
     name: str,
@@ -83,6 +100,7 @@ def _end(
         stage.status = status
         stage.ended = now_iso()
         stage.summary = summary
+        _spent(run_id, name, stage)
         if result is not None:
             stage.failures = result.failures
             stage.commands = result.commands
@@ -124,6 +142,7 @@ def _end_qa(run_id: str, outcome: qa.QaOutcome, wanted: str) -> None:
         stage.summary = outcome.summary
         stage.cost_usd = outcome.cost_usd
         stage.turns = outcome.turns
+        _spent(run_id, "qa", stage)
         stage.flows = outcome.flows
 
     queue.update(run_id, apply)
@@ -139,6 +158,7 @@ def _end_simplify(run_id: str, outcome: simplify.SimplifyOutcome) -> None:
         stage.summary = outcome.summary
         stage.cost_usd = outcome.cost_usd
         stage.turns = outcome.turns
+        _spent(run_id, "simplify", stage)
         if outcome.sha and outcome.tree and outcome.ref:
             state.sha = outcome.sha
             state.tree = outcome.tree
@@ -752,7 +772,8 @@ def retry(state: RunState, request: Request, status: str, exc: BaseException | N
 
 
 def finalize(run_id: str, exc: BaseException | None, clean: bool) -> None:
-    """Writes the run's final status, report and cycle page; `exc` is what ended the run, if any.
+    """Writes the run's final status, report and cycle page, then the desktop alert of a nightly
+    run that is not queued again; `exc` is what ended the run, if any.
 
     A verification a stack failure ended `error` is queued again once (see `retry`), and a nightly
     run stopped for a verification every time (see `requeue`); its error names the new run.
@@ -769,7 +790,9 @@ def finalize(run_id: str, exc: BaseException | None, clean: bool) -> None:
             error = f"{error}; queued again as run {again}"
         now = now_iso()
         broken = next((n for n, s in state.stages.items() if s.status == "failed"), None)
-        for stage in state.stages.values():
+        for name, stage in state.stages.items():
+            if stage.reused_from is None:
+                _spent(run_id, name, stage)
             if stage.status == "running":
                 stage.status = "cancelled" if status == "cancelled" else "failed"
                 stage.ended = now
@@ -798,6 +821,8 @@ def finalize(run_id: str, exc: BaseException | None, clean: bool) -> None:
     topics.refresh(run_id)
     if again:
         print(f"qg: run {run_id}: {error}", file=sys.stderr)
+    if request.mode == "nightly" and not again:
+        nightly.notify(queue.load(run_id), report.load_findings(run_id))
 
 
 def abandon(run_id: str, reason: str) -> None:

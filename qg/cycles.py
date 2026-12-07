@@ -12,6 +12,7 @@ from qg import paths
 from qg.util import atomic_write, die, now_iso
 
 STATUSES = ("open", "ready")
+RELEASE_PRD = "RELEASE"
 ARTIFACT_URL = re.compile(r"^https://claude\.ai/(?:code/)?artifact/\S+$")
 
 

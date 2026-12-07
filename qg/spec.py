@@ -190,6 +190,7 @@ def review(repo: str, sha: str, base: str, plan: str, prd: str, phase: str, run_
             box,
             prompt,
             name="spec",
+            stage="qa",
             tools=TOOLS,
             edits=False,
             max_turns=MAX_TURNS,
