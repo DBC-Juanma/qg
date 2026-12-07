@@ -1,0 +1,97 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["pillow>=11"]
+# ///
+"""Compare two screenshots and report the change as text, or write a downscaled copy of one.
+
+Usage:
+  visual-check BEFORE AFTER [--cell 24] [--tolerance 12]   -> verdict, changed %, changed regions; exit 1 if changed
+  visual-check --thumb IMAGE [--width 1000]               -> writes IMAGE.thumb.png and prints its path
+"""
+
+import argparse
+import sys
+from collections import deque
+from pathlib import Path
+
+from PIL import Image, ImageChops, ImageStat
+
+
+def thumb(path: Path, width: int) -> Path:
+    """A copy of the image no wider than `width`, next to it; returns its path."""
+    image = Image.open(path)
+    if image.width > width:
+        image = image.resize((width, round(image.height * width / image.width)), Image.LANCZOS)
+    out = path.with_name(f"{path.stem}.thumb.png")
+    image.save(out, optimize=True)
+    return out
+
+
+def changed_cells(before: Image.Image, after: Image.Image, cell: int, tolerance: int) -> set[tuple[int, int]]:
+    """Grid cells whose mean per-channel difference exceeds the tolerance."""
+    diff = ImageChops.difference(before, after)
+    cells = set()
+    for row in range(0, diff.height, cell):
+        for col in range(0, diff.width, cell):
+            box = diff.crop((col, row, min(col + cell, diff.width), min(row + cell, diff.height)))
+            if max(ImageStat.Stat(box).mean) > tolerance:
+                cells.add((col // cell, row // cell))
+    return cells
+
+
+def regions(cells: set[tuple[int, int]], cell: int) -> list[tuple[int, int, int, int]]:
+    """Bounding boxes (x, y, w, h) in pixels of each group of touching changed cells, largest first."""
+    pending, boxes = set(cells), []
+    while pending:
+        start = pending.pop()
+        queue, members = deque([start]), [start]
+        while queue:
+            col, row = queue.popleft()
+            for neighbour in ((col + 1, row), (col - 1, row), (col, row + 1), (col, row - 1)):
+                if neighbour in pending:
+                    pending.remove(neighbour)
+                    queue.append(neighbour)
+                    members.append(neighbour)
+        cols, rows = [c for c, _ in members], [r for _, r in members]
+        boxes.append((min(cols) * cell, min(rows) * cell, (max(cols) - min(cols) + 1) * cell, (max(rows) - min(rows) + 1) * cell))
+    return sorted(boxes, key=lambda b: b[2] * b[3], reverse=True)
+
+
+def compare(before_path: Path, after_path: Path, cell: int, tolerance: int) -> tuple[str, bool]:
+    """The text report of the comparison and whether anything changed."""
+    before, after = Image.open(before_path).convert("RGB"), Image.open(after_path).convert("RGB")
+    if before.size != after.size:
+        return (f"CAMBIOS: tamaño distinto, {before.width}x{before.height} → {after.width}x{after.height}", True)
+    cells = changed_cells(before, after, cell, tolerance)
+    total = -(-before.width // cell) * -(-before.height // cell)
+    if not cells:
+        return (f"SIN CAMBIOS ({before.width}x{before.height})", False)
+    boxes = regions(cells, cell)
+    lines = [f"CAMBIOS: {100 * len(cells) / total:.1f}% de la imagen ({before.width}x{before.height}), {len(boxes)} zona(s)"]
+    lines += [f"  zona x={x} y={y} w={w} h={h}" for x, y, w, h in boxes[:10]]
+    return ("\n".join(lines), True)
+
+
+def main() -> int:
+    """Run the command line; exit 1 when the images differ."""
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("images", nargs="+", type=Path)
+    parser.add_argument("--thumb", action="store_true")
+    parser.add_argument("--width", type=int, default=1000)
+    parser.add_argument("--cell", type=int, default=24)
+    parser.add_argument("--tolerance", type=int, default=12)
+    args = parser.parse_args()
+    if args.thumb:
+        for image in args.images:
+            print(thumb(image, args.width))
+        return 0
+    if len(args.images) != 2:
+        parser.error("compare needs exactly two images: BEFORE AFTER")
+    report, changed = compare(args.images[0], args.images[1], args.cell, args.tolerance)
+    print(report)
+    return 1 if changed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

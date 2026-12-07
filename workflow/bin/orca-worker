@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""orca-worker NAME BRIEF [--repo DIR] [--model ID] [--effort LEVEL] [--base-branch REF] [--branch NAME] [--profile FILE] [--dry-run]: lints the brief, creates an Orca worktree, opens a terminal in it running `claude`, with `--settings <repo>/.claude/worker-profile.json` when the project has one (or --profile is given). Exit 0 and `OK <name> <worktree> <handle>` (plus `(no lean profile for <repo>)`), else exit 1."""
+import argparse
+import glob
+import json
+import os
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+SCRIPT = Path(os.path.realpath(__file__))
+
+
+def run(cmd):
+    """Runs a command and returns the CompletedProcess without raising; input list of str."""
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
+def main_checkout(cwd):
+    """Returns the main checkout of the repo containing cwd; input str or None, output Path."""
+    cmd = ["git"] + (["-C", cwd] if cwd else []) + ["worktree", "list", "--porcelain"]
+    out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+    return Path(out.splitlines()[0].removeprefix("worktree ")).resolve()
+
+
+def find_value(node, keys, accept):
+    """Returns the first string under one of keys that accept() approves, walking nested JSON; output str or None."""
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k in keys and isinstance(v, str) and accept(v):
+                return v
+        for v in node.values():
+            found = find_value(v, keys, accept)
+            if found:
+                return found
+    elif isinstance(node, list):
+        for v in node:
+            found = find_value(v, keys, accept)
+            if found:
+                return found
+    return None
+
+
+def plugin_dir():
+    """Returns the Orca agent-view plugin dir from the env or the single match under ~/.config/orca, else None."""
+    env = os.environ.get("ORCA_CLAUDE_AGENT_VIEW_PLUGIN_DIR")
+    if env:
+        return env
+    found = glob.glob(os.path.expanduser("~/.config/orca/claude-agent-view/*/orca-agent-view"))
+    return found[0] if len(found) == 1 else None
+
+
+def main():
+    """Entry point; returns the process exit code."""
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("name")
+    ap.add_argument("brief")
+    ap.add_argument("--repo")
+    ap.add_argument("--model", default="claude-opus-5-5")
+    ap.add_argument("--effort")
+    ap.add_argument("--base-branch")
+    ap.add_argument("--branch")
+    ap.add_argument("--profile")
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args()
+
+    brief = Path(a.brief).resolve(strict=True)
+    repo = main_checkout(str(Path(a.repo).resolve(strict=True)) if a.repo else None)
+    profile = Path(a.profile).resolve(strict=True) if a.profile else repo / ".claude" / "worker-profile.json"
+    has_profile = profile.is_file()
+
+    lint = run([str(SCRIPT.parent / "brief-lint"), str(brief), "--repo", str(repo)])
+    if lint.returncode != 0:
+        print(lint.stdout + lint.stderr, end="")
+        return 1
+
+    create = ["orca", "worktree", "create", "--repo", f"path:{repo}", "--name", a.name, "--json"]
+    if a.base_branch:
+        create += ["--base-branch", a.base_branch]
+    if a.branch:
+        create += ["--branch", a.branch]
+    prompt = f"Your brief: {brief}. Read it and do it."
+
+    claude = ["claude"]
+    if plugin_dir():
+        claude += ["--plugin-dir", plugin_dir()]
+    if has_profile:
+        claude += ["--settings", str(profile)]
+    claude += ["--dangerously-skip-permissions", "--model", a.model]
+    if a.effort:
+        claude += ["--effort", a.effort]
+    claude += ["--", prompt]
+
+    def terminal_cmd(worktree):
+        return ["orca", "terminal", "create", "--worktree", f"path:{worktree}", "--title", a.name, "--command", shlex.join(claude), "--json"]
+
+    if a.dry_run:
+        print("1. " + shlex.join(create))
+        print("2. " + shlex.join(terminal_cmd("<worktree>")))
+        return 0
+
+    made = run(create)
+    if made.returncode != 0:
+        print(made.stdout + made.stderr, end="")
+        return 1
+    data = json.loads(made.stdout)
+    worktree = find_value(data, {"path", "worktreePath"}, lambda v: Path(v).is_dir() and Path(v).resolve() != repo)
+    if not worktree:
+        print(made.stdout)
+        return 1
+
+    cmd = terminal_cmd(worktree)
+    launched = run(cmd)
+    if launched.returncode != 0:
+        print(launched.stdout + launched.stderr, end="")
+        print(f"launch failed; worktree {worktree} is kept. Retry: {shlex.join(cmd)}", file=sys.stderr)
+        return 1
+    handle = find_value(json.loads(launched.stdout), {"handle", "terminalHandle"}, lambda v: True) or ""
+    note = "" if has_profile else f" (no lean profile for {repo.name})"
+    print(f"OK {a.name} {worktree} {handle}".rstrip() + note)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,5 @@
+{
+  "name": "dbc-workflow",
+  "version": "0.1.0",
+  "description": "Keeps sessions from burning tokens for nothing: guards on what enters the main context, the coordinator/worker feature procedure, and token audits."
+}

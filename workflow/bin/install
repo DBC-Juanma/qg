@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Install qg's Claude Code workflow for this user. In: nothing. Out: plugins installed, CLIs linked into ~/.local/bin, LSP binaries, claude-burn timer; exit 1 on the first failure.
+set -euo pipefail
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+repo=$(cd "$here/../.." && pwd)
+bin="$HOME/.local/bin"
+mkdir -p "$bin" "$HOME/.config/systemd/user"
+
+if claude plugin marketplace list | grep -q '^ *❯\? *dbc\b'; then
+  claude plugin marketplace update dbc
+else
+  claude plugin marketplace add "$repo"
+fi
+claude plugin install dbc-workflow@dbc
+claude plugin install dbc-lsp@dbc
+claude plugin disable dbc-lsp@dbc
+
+for tool in "$here"/*; do
+  name=$(basename "$tool")
+  [ "$name" = install ] && continue
+  [ -x "$tool" ] || continue
+  ln -sfn "$tool" "$bin/$name"
+done
+
+"$here/lsp-setup"
+
+cp "$repo/workflow/systemd/claude-burn.service" "$repo/workflow/systemd/claude-burn.timer" "$HOME/.config/systemd/user/"
+systemctl --user daemon-reload
+systemctl --user enable --now claude-burn.timer
+echo "qg workflow installed from $repo"

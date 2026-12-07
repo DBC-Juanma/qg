@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""brief-lint BRIEF.md [...] [--repo DIR]: checks that a worker brief can be dispatched. Exit 0 and `OK <file>`, else exit 1 and one line per failure."""
+import argparse
+import re
+import sys
+from pathlib import Path
+
+PATH_RE = re.compile(r"(?<![\w./~-])((?:/|[\w.-]+/)[\w./@+-]*[\w@+-]|[\w-]+\.(?:py|ts|tsx|js|jsx|md|json|ya?ml|toml|sh|sql|html|css|rs|rb|go))(?::(\d+)(?:-(\d+))?)?")
+RUN_ID_RE = re.compile(r"\b20\d{6}-\d{6}-[0-9a-f]{4}\b")
+VERIFY_RE = re.compile(r"qg lite|\bverify\b", re.I)
+CAP_RE = re.compile(r"(?:≤|<=|<|at most|max(?:imum)?(?: of)?|up to)?\s*(\d+)\s*lines?\b", re.I)
+FORBIDDEN = [
+    ("qg verify", re.compile(r"qg verify", re.I)),
+    ("a hand battery run", re.compile(r"qg-battery\.sh|run (?:the |a |your )?(?:release )?battery|battery (?:by hand|yourself)", re.I)),
+    ("ruff", re.compile(r"\bruff\b", re.I)),
+    ("make test", re.compile(r"make test", re.I)),
+    ("a local server or stack", re.compile(r"docker compose up|uvicorn|prove it live on a throwaway|boot (?:a |the )?(?:local |throwaway )?(?:server|stack|app)|start (?:a |the )?(?:local |throwaway )?(?:server|stack)", re.I)),
+]
+NEGATION_RE = re.compile(r"\b(?:do not|don't|dont|never|not|no|without|forbidden|must not|nor|instead of)\b", re.I)
+CHANGE_WORDS = re.compile(r"\b(?:read|reference|copy|pattern|see|like|mirror|example)\b", re.I)
+
+
+def sentences(text):
+    """Splits text into sentence-like chunks by line and by '. '; input str, output list of str."""
+    out = []
+    for line in text.splitlines():
+        out.extend(re.split(r"(?<=[.;!?])\s+", line))
+    return out
+
+
+def existing_files(text, repo):
+    """Returns the set of existing file paths named in text; input brief text and optional repo Path, output set of Path."""
+    found = set()
+    for m in PATH_RE.finditer(text):
+        raw = m.group(1)
+        p = Path(raw)
+        if not p.is_absolute():
+            if repo is None:
+                continue
+            p = repo / raw
+        if p.is_file():
+            found.add(p.resolve())
+    return found
+
+
+def has_directory_only(text, repo):
+    """True when text names existing directories but no existing file; input text and repo, output bool."""
+    for m in PATH_RE.finditer(text):
+        p = Path(m.group(1))
+        if not p.is_absolute() and repo is not None:
+            p = repo / p
+        if p.is_absolute() and p.is_dir():
+            return True
+    return False
+
+
+def lint(path, repo):
+    """Lints one brief; input brief Path and repo, output (failures, warnings) lists of str."""
+    text = path.read_text()
+    fails, warns = [], []
+    files = existing_files(text, repo)
+    if not files:
+        fails.append("no existing file path to change" + (" (directory-only scope)" if has_directory_only(text, repo) else "") + (" (pass --repo for relative paths)" if repo is None else ""))
+    elif len(files) < 2:
+        fails.append("names only one existing file: need one to change and one to read")
+    if not VERIFY_RE.search(text):
+        fails.append("does not say how to verify (`qg lite` or a `verify` command)")
+    caps = [int(m.group(1)) for s in sentences(text) if re.search(r"report|≤|<=|at most", s, re.I) for m in CAP_RE.finditer(s)]
+    if not caps:
+        fails.append("no report cap: say '≤5 lines'")
+    elif min(caps) > 5:
+        fails.append(f"report cap is {min(caps)} lines: must be ≤5")
+    elif max(caps) > 5:
+        fails.append(f"contradictory report caps {sorted(set(caps))}: keep ≤5")
+    if "fix" in path.name.lower() or "fix" in (text.splitlines() or [""])[0].lower() or re.search(r"^#.*\bfix", text, re.I | re.M):
+        if not RUN_ID_RE.search(text):
+            fails.append("fix brief names no qg run id (like 20261206-054658-1f1d)")
+    for lineno, line in enumerate(text.splitlines(), 1):
+        for sent in re.split(r"(?<=[.;!?])\s+", line):
+            for label, rx in FORBIDDEN:
+                m = rx.search(sent)
+                if m and not NEGATION_RE.search(sent[: m.start()]):
+                    fails.append(f"line {lineno} orders {label}: {sent.strip()[:70]}")
+    if len(text.splitlines()) > 120:
+        warns.append(f"brief is {len(text.splitlines())} lines (over 120): split it")
+    return fails, warns
+
+
+def main():
+    """CLI entry: parses args, lints each brief, prints verdicts, exits 1 if any failed."""
+    ap = argparse.ArgumentParser()
+    ap.add_argument("briefs", nargs="+", type=Path)
+    ap.add_argument("--repo", type=Path)
+    a = ap.parse_args()
+    repo = a.repo.resolve() if a.repo else None
+    bad = False
+    for b in a.briefs:
+        fails, warns = lint(b, repo)
+        for w in warns:
+            print(f"WARN {b}: {w}")
+        for f in fails:
+            print(f"FAIL {b}: {f}")
+        if not fails:
+            print(f"OK {b}")
+        bad = bad or bool(fails)
+    sys.exit(1 if bad else 0)
+
+
+main()

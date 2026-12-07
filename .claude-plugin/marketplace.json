@@ -1,0 +1,18 @@
+{
+  "name": "dbc",
+  "owner": {
+    "name": "DeepBlueCoding"
+  },
+  "plugins": [
+    {
+      "name": "dbc-workflow",
+      "source": "./workflow",
+      "description": "Context guards, the feature procedure and token audits for Claude Code sessions"
+    },
+    {
+      "name": "dbc-lsp",
+      "source": "./workflow/lsp",
+      "description": "Symbol navigation for Python (ty) and TypeScript (native TypeScript 7 server), enabled per repo by a worker profile"
+    }
+  ]
+}

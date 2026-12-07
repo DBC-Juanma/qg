@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Install the two language servers the dbc-lsp plugin runs. In: nothing. Out: `ty`, `ty-lsp` and `tsc-native` in ~/.local/bin.
+set -euo pipefail
+TY_VERSION=1.2.0
+TS_VERSION=7.0.2
+PREFIX="$HOME/.local/share/dbc-lsp"
+uv tool install --force "ty==$TY_VERSION"
+mkdir -p "$PREFIX"
+npm install --prefix "$PREFIX" "typescript@$TS_VERSION"
+exe=$(find "$PREFIX/node_modules/@typescript" -type f -name tsc -perm -u+x | head -1)
+test -n "$exe"
+ln -sfn "$exe" "$HOME/.local/bin/tsc-native"
+ln -sfn "$(cd "$(dirname "$0")" && pwd)/ty-lsp" "$HOME/.local/bin/ty-lsp"
+ty --version
+tsc-native --version

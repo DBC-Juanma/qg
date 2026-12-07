@@ -274,6 +274,13 @@ passing the run's database (`{pg_url_async}`) to you as a `review` line, and add
 `qa` to `stages` and to `deploy.prod` once configured, `affected:` to run only the tests a change needs, then
 `lite:` and `rules:`. The full schema is in [verify.json](#verifyyml).
 
+## Claude Code workflow
+
+`workflow/` holds the Claude Code side: a plugin that guards the main thread against token waste, the feature
+procedure for coordinator and one-shot workers, `orca-worker` to launch a worker with the project's own profile,
+symbol navigation through LSP, and `git-worktree-share` for dependencies shared across worktrees. Install it with
+`workflow/bin/install`; see [workflow/README.md](workflow/README.md).
+
 ## Troubleshooting
 
 | Symptom | Cause | Fix |

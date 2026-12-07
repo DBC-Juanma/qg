@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""Token burn per Claude Code session over the last hours, from the local transcripts, with what drives it.
+
+Usage: claude-burn [--hours 5] [--top 15] [--report] [--lines REPO] [--project SUBSTR]
+  --project S   only sessions whose project directory contains S, in the table and the header
+  --report      also writes the table to ~/.local/state/claude-burn/<date>.md
+  --lines REPO  adds tok/línea: context of a worktree session of REPO (and its subagents) per line changed by the
+                first-parent merge on REPO's current branch that brought in the piece's branch (else the merge naming the piece as a whole
+                token in its subject); blank when not merged, ~ when the session began before the window; a footnote gives the piece total
+
+Weight is a relative cost proxy, not the official quota formula: output x5, cache writes x1.25, input x1, cache reads x0.1.
+Burn is the sum over requests of their context (input + cache read + cache write; an advisor call counts only its last
+main-model pass). base is the context of the first request of the main transcript, whatever the window, base% the share of all context that is that preamble re-read (each request counts at most its own context),
+llamadas/pet the tool calls per request, lecturas solas the share of requests whose only call is a read.
+Flags: CTX>200k (median main-thread context over 200k), 1×1 (under 1.2 calls/request and over 50% lone reads, 30+ requests),
+BASE (base% over 40%, 30+ requests), IMG (an image read whole), DUMP (a single tool result over 40k characters).
+"""
+
+import argparse
+import json
+import re
+import shlex
+import statistics
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+PROJECTS = Path.home() / ".claude" / "projects"
+REPORTS = Path.home() / ".local" / "state" / "claude-burn"
+IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+MAX_CONTEXT = 200_000
+MAX_RESULT_CHARS = 40_000
+MIN_REQUESTS = 30
+READ_TOOLS = {"Read", "Grep", "Glob"}
+READ_COMMANDS = {"grep", "rg", "cat", "head", "tail", "ls", "find", "wc"}
+GIT_READS = {"show", "log", "diff"}
+FILTERS = {"head", "tail", "cut", "sort", "uniq", "wc", "tr", "awk", "grep", "rg", "column"}
+WORKTREE_PREFIX = "-home-juanma-orca-workspaces-"
+
+
+@dataclass
+class Request:
+    """One API request, merged from every transcript line sharing its message id."""
+
+    session_id: str
+    project: str
+    thread: str
+    sidechain: bool
+    stamp: datetime
+    usage: dict = field(default_factory=dict)
+    calls: list[dict] = field(default_factory=list)
+
+
+@dataclass
+class Session:
+    """What one session (main thread and its subagents) spent."""
+
+    session_id: str
+    project: str
+    title: str = ""
+    requests: int = 0
+    weight: float = 0.0
+    output: int = 0
+    total_context: int = 0
+    base: int = 0
+    base_context: int = 0
+    calls: int = 0
+    lone_reads: int = 0
+    main_contexts: list[int] = field(default_factory=list)
+    images: int = 0
+    dumps: int = 0
+    before_window: bool = False
+
+    @property
+    def base_share(self) -> float:
+        """Share of the context re-read that is the fixed preamble."""
+        return self.base_context / self.total_context if self.total_context else 0.0
+
+    @property
+    def calls_per_request(self) -> float:
+        """Tool calls per request."""
+        return self.calls / self.requests
+
+    @property
+    def lone_share(self) -> float:
+        """Share of requests whose only tool call is a read."""
+        return self.lone_reads / self.requests
+
+    def flags(self) -> list[str]:
+        """The waste markers of this session."""
+        marks = []
+        if self.main_contexts and statistics.median(self.main_contexts) > MAX_CONTEXT:
+            marks.append("CTX>200k")
+        if self.requests >= MIN_REQUESTS and self.calls_per_request < 1.2 and self.lone_share > 0.5:
+            marks.append("1×1")
+        if self.requests >= MIN_REQUESTS and self.base_share > 0.4:
+            marks.append("BASE")
+        if self.images:
+            marks.append(f"IMG×{self.images}")
+        if self.dumps:
+            marks.append(f"DUMP×{self.dumps}")
+        return marks
+
+
+def weight(usage: dict) -> float:
+    """The relative cost of one request's usage."""
+    return (
+        usage.get("output_tokens", 0) * 5
+        + usage.get("cache_creation_input_tokens", 0) * 1.25
+        + usage.get("input_tokens", 0)
+        + usage.get("cache_read_input_tokens", 0) * 0.1
+    )
+
+
+def tokens(usage: dict) -> int:
+    """Input tokens of one usage block."""
+    return usage.get("input_tokens", 0) + usage.get("cache_read_input_tokens", 0) + usage.get("cache_creation_input_tokens", 0)
+
+
+def context(usage: dict) -> int:
+    """Real context of a request: its last main-model pass, since an advisor call makes the top-level usage sum two passes."""
+    passes = [it for it in usage.get("iterations") or [] if it.get("type") == "message"]
+    return tokens(passes[-1]) if passes else tokens(usage)
+
+
+def read_command(words: list[str]) -> bool:
+    """Whether one simple command (first pipeline stage) only reads."""
+    head = Path(words[0]).name
+    if head in READ_COMMANDS:
+        return True
+    if head == "sed":
+        return "-n" in words[1:] and not any(w.startswith("-i") or w == "--in-place" for w in words[1:])
+    if head == "git":
+        rest = [w for i, w in enumerate(words[1:]) if not w.startswith("-") and (i == 0 or words[i] not in ("-C", "-c"))]
+        return bool(rest) and rest[0] in GIT_READS
+    return False
+
+
+def filter_command(words: list[str]) -> bool:
+    """Whether a later pipeline stage is a plain filter."""
+    head = Path(words[0]).name
+    if head == "sed":
+        return not any(w.startswith("-i") or w == "--in-place" for w in words[1:])
+    return head in FILTERS
+
+
+def read_pipeline(words: list[str]) -> bool:
+    """Whether a pipeline is one read command piped only into filters."""
+    stages: list[list[str]] = [[]]
+    for token in words:
+        if token == "|":
+            stages.append([])
+        else:
+            stages[-1].append(token)
+    return all(stages) and read_command(stages[0]) and all(filter_command(stage) for stage in stages[1:])
+
+
+def is_read(call: dict) -> bool:
+    """Whether a tool call only reads: Read/Grep/Glob, or a shell command made only of read commands (each optionally piped into filters, cd and echo ignored)."""
+    if call.get("name") in READ_TOOLS:
+        return True
+    command = str(call.get("input", {}).get("command", ""))
+    if call.get("name") != "Bash" or "<<" in command:
+        return False
+    command = re.sub(r"\d*>>?\s*(?:&\d|/dev/null)", " ", command.replace("\\\n", " "))
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|\n")
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return False
+    if any(">" in token for token in tokens):
+        return False
+    segments: list[list[str]] = [[]]
+    for token in tokens:
+        if token and set(token) <= set(";&|\n") and token != "|":
+            segments.append([])
+        else:
+            segments[-1].append(token)
+    segments = [seg for seg in segments if seg and seg[0] not in ("cd", "echo", "printf")]
+    return bool(segments) and all(read_pipeline(seg) for seg in segments)
+
+
+def scan(since: datetime) -> dict[str, Session]:
+    """Sessions with activity since an instant, read from every transcript touched since then."""
+    sessions: dict[str, Session] = {}
+    requests: dict[tuple[str, str], Request] = {}
+    thread_base: dict[tuple[str, str], int] = {}
+    for path in PROJECTS.glob("**/*.jsonl"):
+        if path.stat().st_mtime < since.timestamp():
+            continue
+        project = path.relative_to(PROJECTS).parts[0]
+        image_reads: set[str] = set()
+        with path.open(errors="ignore") as handle:
+            for line in handle:
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                session_id = record.get("sessionId")
+                if not session_id:
+                    continue
+                session = sessions.setdefault(session_id, Session(session_id, project))
+                if record.get("aiTitle") or record.get("customTitle"):
+                    session.title = record.get("customTitle") or record["aiTitle"]
+                usage = (record.get("message") or {}).get("usage")
+                if record.get("type") == "assistant" and usage and context(usage) and (session_id, str(path)) not in thread_base:
+                    thread_base[(session_id, str(path))] = context(usage)
+                    if "/subagents/" not in str(path) and not record.get("isSidechain") and not session.base:
+                        session.base = context(usage)
+                stamp = record.get("timestamp")
+                if not stamp:
+                    continue
+                moment = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                if moment < since:
+                    session.before_window = True
+                    continue
+                sidechain = bool(record.get("isSidechain")) or "/subagents/" in str(path)
+                message = record.get("message") or {}
+                if record.get("type") == "assistant":
+                    key = (message.get("id", ""), record.get("requestId", ""))
+                    request = requests.setdefault(key, Request(session_id, project, str(path), sidechain, moment))
+                    if message.get("usage"):
+                        request.usage = message["usage"]
+                    for block in message.get("content") or []:
+                        if block.get("type") != "tool_use":
+                            continue
+                        request.calls.append(block)
+                        if not sidechain and block.get("name") == "Read":
+                            if str(block.get("input", {}).get("file_path", "")).lower().endswith(IMAGE_SUFFIXES):
+                                image_reads.add(block.get("id", ""))
+                elif record.get("type") == "user" and not sidechain and isinstance(message.get("content"), list):
+                    for block in message["content"]:
+                        if block.get("type") != "tool_result":
+                            continue
+                        if block.get("tool_use_id") in image_reads:
+                            session.images += 1
+                        elif len(json.dumps(block.get("content"))) > MAX_RESULT_CHARS:
+                            session.dumps += 1
+    for request in sorted(requests.values(), key=lambda r: r.stamp):
+        session = sessions[request.session_id]
+        used = context(request.usage)
+        session.requests += 1
+        session.weight += weight(request.usage)
+        session.output += request.usage.get("output_tokens", 0)
+        session.total_context += used
+        session.calls += len(request.calls)
+        session.lone_reads += len(request.calls) == 1 and is_read(request.calls[0])
+        if used:
+            session.base_context += min(thread_base[(request.session_id, request.thread)], used)
+            if not request.sidechain:
+                session.main_contexts.append(used)
+    return {sid: s for sid, s in sessions.items() if s.requests}
+
+
+def git(repo: Path, *args: str) -> str:
+    """Output of a git command in the repo."""
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True).stdout
+
+
+def piece_of(project: str, repo: Path) -> str:
+    """The piece name of a worktree project directory of the repo, or empty."""
+    prefix = f"{WORKTREE_PREFIX}{repo.name}-"
+    return project.removeprefix(prefix) if project.startswith(prefix) else ""
+
+
+def whole_token(name: str, subject: str) -> bool:
+    """Whether the name appears in the subject as a whole token, not inside a longer name."""
+    return re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", subject, re.IGNORECASE) is not None
+
+
+class Merges:
+    """First-parent merges on a repo's current branch since an instant, with the piece each one belongs to."""
+
+    def __init__(self, repo: Path, since: datetime):
+        self.repo = repo
+        self.merges = [
+            line.split(" ", 1)
+            for line in git(repo, "log", "--first-parent", "--merges", "--format=%H %s", f"--since={since.isoformat()}").splitlines()
+        ]
+        self.branches = {ref.rsplit("/", 1)[-1]: ref for ref in git(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads").split()}
+        self.lines: dict[str, int] = {}
+        self.second_parents = {sha: git(repo, "rev-parse", f"{sha}^2").strip() for sha, _ in self.merges}
+
+    def merge_of(self, piece: str) -> str:
+        """The merge sha of a piece: the first merge that brought its branch tip in, else the latest merge whose second parent is on the branch's own first-parent line when the branch has commits past its merge, else the unique subject naming it as a whole token, else the unique one naming its name without the leading word."""
+        shas = {sha for sha, _ in self.merges}
+        if piece in self.branches:
+            first = git(self.repo, "rev-list", "--first-parent", "--ancestry-path", "--merges", "--reverse", f"{self.branches[piece]}..HEAD").split()
+            if first and first[0] in shas:
+                return first[0]
+            own = set(git(self.repo, "rev-list", "--first-parent", self.branches[piece]).split())
+            ours = [sha for sha in self.second_parents if self.second_parents[sha] in own]
+            if ours:
+                return ours[0]
+        for name in (piece, piece.split("-", 1)[-1]):
+            hits = [sha for sha, subject in self.merges if whole_token(name, subject)]
+            if len(hits) == 1:
+                return hits[0]
+        return ""
+
+    def changed(self, sha: str) -> int:
+        """Lines changed (insertions plus deletions) by a merge."""
+        if sha not in self.lines:
+            stat = git(self.repo, "diff", "--shortstat", f"{sha}^1", sha)
+            self.lines[sha] = sum(int(n) for n in re.findall(r"(\d+) (?:insertion|deletion)", stat))
+        return self.lines[sha]
+
+
+def tokens_per_line(session: Session, repo: Path, merges: Merges) -> str:
+    """Σ context per changed line of the piece's merge, blank when not merged, prefixed ~ when the session began before the window."""
+    piece = piece_of(session.project, repo)
+    sha = merges.merge_of(piece) if piece else ""
+    if not sha:
+        return ""
+    return ("~" if session.before_window else "") + f"{session.total_context // merges.changed(sha):,}"
+
+
+def piece_totals(shown: list[Session], sessions: dict[str, Session], repo: Path, merges: Merges) -> list[str]:
+    """Footnote lines: per merged piece of the shown sessions, all its sessions' context over the merge's lines."""
+    lines = []
+    for piece in dict.fromkeys(piece_of(s.project, repo) for s in shown):
+        sha = merges.merge_of(piece) if piece else ""
+        if sha:
+            total = sum(s.total_context for s in sessions.values() if piece_of(s.project, repo) == piece)
+            lines.append(f"{piece}: {total / 1e6:.1f}M de contexto en {merges.changed(sha)} líneas = {total // merges.changed(sha):,} tok/línea")
+    return lines
+
+
+def table(sessions: dict[str, Session], hours: float, top: int, repo: Path | None, since: datetime, project: str) -> str:
+    """The report: totals, then the heaviest sessions with their context shape and flags."""
+    sessions = {sid: s for sid, s in sessions.items() if project in s.project}
+    ranked = sorted(sessions.values(), key=lambda s: s.weight, reverse=True)
+    total = sum(s.weight for s in ranked) or 1
+    requests = sum(s.requests for s in ranked)
+    total_context = sum(s.total_context for s in ranked)
+    merges = Merges(repo, since) if repo else None
+    header = ["peso", "sesión", "proyecto", "peticiones", "base", "base%", "mediana", "pico", "llamadas/pet", "lecturas solas"]
+    lines = [
+        f"claude-burn — últimas {hours:g} h: {requests} peticiones, {total_context / 1e6:.0f}M de contexto releído, "
+        f"{sum(s.output for s in ranked) / 1e3:.0f}k tokens escritos, "
+        f"base% {100 * sum(s.base_context for s in ranked) / (total_context or 1):.0f}%, "
+        f"llamadas/pet {sum(s.calls for s in ranked) / (requests or 1):.2f}",
+        "",
+        "| " + " | ".join(header + (["tok/línea"] if repo else []) + ["avisos"]) + " |",
+        "|---:|---|---|" + "---:|" * (len(header) - 3) + ("---:|" if repo else "") + "---|",
+    ]
+    for s in ranked[:top]:
+        ctx = s.main_contexts or [0]
+        cells = [
+            f"{100 * s.weight / total:.0f}%", (s.title or s.session_id[:8])[:40], s.project.removeprefix("-home-juanma-")[:28],
+            str(s.requests), f"{s.base // 1000}k", f"{100 * s.base_share:.0f}%", f"{int(statistics.median(ctx)) // 1000}k",
+            f"{max(ctx) // 1000}k", f"{s.calls_per_request:.2f}", f"{100 * s.lone_share:.0f}%",
+        ]
+        if repo:
+            cells.append(tokens_per_line(s, repo, merges))
+        lines.append("| " + " | ".join(cells + [" ".join(s.flags())]) + " |")
+    if repo:
+        lines += ["", *piece_totals(ranked[:top], sessions, repo, merges)]
+    return "\n".join(lines)
+
+
+def main() -> int:
+    """Print the report and optionally save it."""
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--hours", type=float, default=5)
+    parser.add_argument("--top", type=int, default=15)
+    parser.add_argument("--report", action="store_true")
+    parser.add_argument("--project", default="", metavar="SUBSTR")
+    parser.add_argument("--lines", type=Path, metavar="REPO")
+    args = parser.parse_args()
+    now = datetime.now(UTC)
+    since = now - timedelta(hours=args.hours)
+    report = table(scan(since), args.hours, args.top, args.lines, since, args.project)
+    print(report)
+    if args.report:
+        REPORTS.mkdir(parents=True, exist_ok=True)
+        (REPORTS / f"{now:%Y-%m-%d}.md").write_text(report + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

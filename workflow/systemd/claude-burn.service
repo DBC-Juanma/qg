@@ -1,0 +1,6 @@
+[Unit]
+Description=Daily token burn report of Claude Code sessions (dbc-workflow)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/claude-burn --hours 24 --top 20 --report
