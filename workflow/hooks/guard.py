@@ -4,14 +4,17 @@ reserves release work to the release manager session.
 Input: the hook event JSON on stdin. Output: a deny decision (PreToolUse) or extra context (UserPromptSubmit,
 PostToolUse) as JSON on stdout, or nothing. Release rules apply to every call, subagents included: in a repository
 whose master (else main) `.qg/verify.json` lists `release_branches`, only the session named in RELEASE_MANAGER_FILE
-runs qg verify with QA or --release, qg check --unverified, deploy_vps.sh, git push other than an explicit remote and
+runs qg verify with QA or --release, qg check --unverified, `qg rc` with any subcommand but show/review/propose
+(new, add, rm, move, set, launch, sync, close; past rc's --repo/--rc options), the script named by `verify.deploy_command`
+(none when the key is absent), git push other than an explicit remote and
 plain non-rc/ branch refspecs, creates/moves/deletes/commits to rc/ branches (fail closed: see rc_branch_action) and
 edits releases/*.md (the first three only when the line runs them, after any env/timeout/nice/xargs/eval/bash -c
 wrapper or as the argument of bash/sh/source/., so reading, grepping, editing or quoting them stays allowed; the
 rest matched on the command text, whatever wraps it; scope covers the cwd, every path, every bare word
 naming a directory and every directory the line's cd/pushd sequence visits, simulated left to right, with each
 -C/--git-dir/--work-tree target resolved against it; it fails closed when git or the JSON cannot be read or a target
-holds `$`, a backtick or `~user`, or names no existing directory); no session runs a Bash line mentioning `release-manager` or writes that file (the operator names the release
+holds `$`, a backtick or `~user`, or names no existing directory; a line that is exactly one `qg rc
+show|review|propose`, with no shell operator outside quotes, is never matched on its text); no session runs a Bash line mentioning `release-manager` or writes that file (the operator names the release
 manager with `! qg-release-manager SESSION_ID`). Other subagent calls carry `agent_id` and are never denied: isolating payloads
 is their job. PostToolUse never denies: it counts lone read calls and polling per session and agent (subagents
 included) and adds a nudge as context. Malformed or empty stdin exits 0 silently.
@@ -39,8 +42,8 @@ FEATURE_WORDS = re.compile(
     re.IGNORECASE,
 )
 FEATURE_NUDGE = (
-    "dbc-workflow: si esto es una feature o un artefacto con varias partes, carga Skill(dbc-workflow:feature) "
-    "antes de planificar o repartir trabajo."
+    "qg: if this is a feature or an artifact with several parts, load Skill(qg:feature) before planning or splitting "
+    "the work."
 )
 SEGMENT_SPLIT = re.compile(r"\|\||&&|;|\n")
 READ_PROGRAMS = {"grep", "rg", "cat", "head", "tail", "ls", "find", "wc", "peek"}
@@ -54,17 +57,16 @@ POLL_WINDOW_SECONDS = 600
 STATE_MAX_AGE_SECONDS = 86400
 RANGE_ARGUMENT = re.compile(r".+:\d+-\d+")
 LONE_READ_NUDGE = (
-    "dbc-workflow: cada lectura suelta vuelve a leer todo el contexto. Pon las próximas lecturas en una sola llamada "
-    "(`peek` con varios patrones y rangos, o varios comandos en una llamada Bash) o delega la exploración amplia en un "
-    "subagente Explore."
+    "qg: every lone read re-reads the whole context. Put the next reads in one call (`peek` with several patterns and "
+    "ranges, or several commands in one Bash call) or hand the wide exploration to an Explore subagent."
 )
 POLL_NUDGE = (
-    "dbc-workflow: no sondees el estado: espera por aviso. Lanza `qg wait <run>` (o el watch) con run_in_background y "
-    "termina el turno; la sesión se reactiva cuando acabe."
+    "qg: do not poll the status, wait to be notified. Launch `qg wait <run>` (or the watch) with run_in_background and "
+    "end the turn; the session wakes up when it finishes."
 )
 RELEASE_MANAGER_FILE = Path(os.environ.get("QG_STATE_ROOT") or Path.home() / ".local" / "state" / "qg") / "release-manager"
 CLAIM_COMMAND = "qg-release-manager"
-DEPLOY_SCRIPT = "deploy_vps.sh"
+UNREADABLE_VERIFY = {"release_branches": ["unreadable"]}
 COMMAND_WRAPPERS = {
     "env", "timeout", "nice", "nohup", "xargs", "eval", "exec", "command", "time", "sudo", "stdbuf", "ionice",
     "bash", "sh", "zsh", "dash", "source", ".", "setsid",
@@ -118,6 +120,8 @@ RC_REF_WRITING_SUBCOMMANDS = {
     "push", "fetch", "pull", "update-ref", "branch", "switch", "checkout", "worktree", "tag", "symbolic-ref", "config",
 }
 RELEASE_WRITE = re.compile(r">|\btee\b|\b(sed|perl)\b.*\s-i|\bpython3?\b|\b(cp|mv|rm|touch|truncate|ln|install|dd)\b", re.S)
+RC_VALUE_OPTIONS = {"--repo", "--rc"}
+RC_OPEN_SUBCOMMANDS = {"show", "review", "propose"}
 
 
 def deny(reason: str) -> dict:
@@ -149,8 +153,8 @@ def check_read(tool_input: dict, cwd: str) -> dict | None:
         lines = line_count(path)
         if lines > MAX_READ_LINES:
             return deny(
-                f"{path.name} tiene {lines} líneas. En el hilo principal lee solo el rango que necesitas "
-                f"(offset/limit, o grep para encontrarlo), o delega la lectura en un subagente que devuelva la conclusión."
+                f"{path.name} has {lines} lines. In the main thread read only the range you need "
+                f"(offset/limit, or grep to find it), or hand the read to a subagent that returns the conclusion."
             )
     return None
 
@@ -227,13 +231,13 @@ def check_bash(tool_input: dict, cwd: str) -> dict | None:
         if "|" in segment or ">" in segment:
             continue
         if words and words[0] == "sleep":
-            return deny("`sleep` gasta un turno esperando. Usa run_in_background y espera su aviso, o Monitor con una condición.")
+            return deny("`sleep` spends a turn waiting. Use run_in_background and wait for its notice, or Monitor with a condition.")
         dumped = dumped_lines(words, cwd)
         if dumped and dumped[1] > MAX_DUMP_LINES:
             return deny(
-                f"Esto vuelca {dumped[1]} líneas de {dumped[0]} en el hilo principal (máximo {MAX_DUMP_LINES}). Usa "
-                f"`peek` para varios rangos o patrones en una llamada, o delega la lectura en un subagente que devuelva "
-                f"la conclusión."
+                f"This dumps {dumped[1]} lines of {dumped[0]} into the main thread (at most {MAX_DUMP_LINES}). Use "
+                f"`peek` for several ranges or patterns in one call, or hand the read to a subagent that returns the "
+                f"conclusion."
             )
     return None
 
@@ -245,8 +249,8 @@ def check_screenshot(tool_input: dict) -> dict | None:
     scale = tool_input.get("scale")
     if scale is None or scale > MAX_SCREENSHOT_SCALE:
         return deny(
-            f"Captura a escala completa en el hilo principal. Pásale scale ≤ {MAX_SCREENSHOT_SCALE} (las coordenadas no "
-            f"cambian), usa find/read_page para localizar elementos, o haz la comprobación visual en un subagente."
+            f"Full-scale screenshot in the main thread. Pass scale ≤ {MAX_SCREENSHOT_SCALE} (coordinates do not "
+            f"change), use find/read_page to locate elements, or do the visual check in a subagent."
         )
     return None
 
@@ -318,7 +322,7 @@ def classify(tool: str, tool_input: dict) -> str:
 def state_dir() -> Path | None:
     """The private per-user state directory (created 0o700), or None when it is not a safe real directory owned by us."""
     runtime = os.environ.get("XDG_RUNTIME_DIR")
-    directory = (Path(runtime) if runtime else Path.home() / ".cache") / "dbc-workflow"
+    directory = (Path(runtime) if runtime else Path.home() / ".cache") / "qg-guard"
     directory.parent.mkdir(parents=True, exist_ok=True)
     directory.mkdir(mode=0o700, exist_ok=True)
     info = os.lstat(directory)
@@ -410,31 +414,52 @@ def git(directory: Path, *args: str) -> subprocess.CompletedProcess:
 
 
 @functools.lru_cache(maxsize=None)
-def has_release_branches(top: Path) -> bool:
-    """Whether a repository releases through RCs: master's (else main's) .qg/verify.json lists verify.release_branches.
+def protected_verify(top: Path) -> dict:
+    """The `verify` section of master's (else main's) .qg/verify.json.
 
-    True (fail closed) when git or the JSON cannot be read; False only when neither branch holds a verify.json."""
+    UNREADABLE_VERIFY (release rules fail closed) when git or the JSON cannot be read; {} when neither branch holds a
+    verify.json or the file has no section."""
     for branch in ("master", "main"):
         exists = git(top, "rev-parse", "--verify", "-q", f"refs/heads/{branch}")
         if exists.returncode == 1:
             continue
         listed = git(top, "ls-tree", "--name-only", branch, ".qg/verify.json")
         if exists.returncode != 0 or listed.returncode != 0:
-            return True
+            return UNREADABLE_VERIFY
         if not listed.stdout.strip():
             continue
         shown = git(top, "show", f"{branch}:.qg/verify.json")
         if shown.returncode != 0:
-            return True
+            return UNREADABLE_VERIFY
         try:
             data = json.loads(shown.stdout)
         except json.JSONDecodeError:
-            return True
+            return UNREADABLE_VERIFY
         if not isinstance(data, dict):
-            return True
+            return UNREADABLE_VERIFY
         verify = data.get("verify")
-        return bool(verify.get("release_branches")) if isinstance(verify, dict) else False
-    return False
+        return verify if isinstance(verify, dict) else {}
+    return {}
+
+
+def has_release_branches(top: Path) -> bool:
+    """Whether a repository releases through RCs: its protected verify.json lists verify.release_branches.
+
+    True (fail closed) when git or the JSON cannot be read; False when neither master nor main holds a verify.json."""
+    return bool(protected_verify(top).get("release_branches"))
+
+
+def deploy_action(command: str, tops: list[Path]) -> str | None:
+    """`run <deploy command>` when a Bash line runs the `verify.deploy_command` of one of the repositories at tops that
+    releases through RCs (matched on the program's file name, whatever wraps it); else None."""
+    programs = {os.path.basename(words[0]) for words in executed_commands(command)}
+    for top in dict.fromkeys(tops):
+        verify = protected_verify(top)
+        deploy = verify.get("deploy_command")
+        words = deploy.split() if isinstance(deploy, str) else []
+        if verify.get("release_branches") and words and os.path.basename(words[0]) in programs:
+            return f"run `{deploy}`"
+    return None
 
 
 def in_release_scope(paths: list[str], cwd: str) -> bool:
@@ -536,6 +561,59 @@ def qg_arguments(words: list[str]) -> list[str] | None:
         module = words.index("-m") + 1
         return words[module + 1:] if words[module:module + 1] == ["qg"] else None
     return None
+
+
+def rc_subcommand(qg: list[str]) -> str | None:
+    """The subcommand of `qg rc` arguments, past --repo/--rc with their values and -h/--help; from any other option
+    on, the remaining words joined (never an open subcommand). None when the arguments do not run `qg rc` or name no
+    subcommand."""
+    if qg[:1] != ["rc"]:
+        return None
+    rest = qg[1:]
+    while rest and rest[0].startswith("-"):
+        if rest[0] in RC_VALUE_OPTIONS:
+            rest = rest[2:]
+        elif rest[0].split("=", 1)[0] in RC_VALUE_OPTIONS or rest[0] in ("-h", "--help"):
+            rest = rest[1:]
+        else:
+            return " ".join(rest)
+    return rest[0] if rest else None
+
+
+def exact_qg_arguments(tokens: list[str]) -> list[str] | None:
+    """The arguments shell tokens pass to qg only when they run it as `qg`, `uv run [options but --script] qg` or
+    `python -m qg` with `-m qg` right after the interpreter; else None."""
+    program = Path(tokens[0]).name
+    if program == "qg":
+        return tokens[1:]
+    if program == "uv" and tokens[1:2] == ["run"]:
+        rest = tokens[2:]
+        while rest and rest[0].startswith("-"):
+            if rest[0].split("=", 1)[0] == "--script":
+                return None
+            rest = rest[2:] if rest[0] in UV_RUN_VALUE_OPTIONS else rest[1:]
+        return rest[1:] if rest and Path(rest[0]).name == "qg" else None
+    if re.fullmatch(r"python[\d.]*", program) and tokens[1:3] == ["-m", "qg"]:
+        return tokens[3:]
+    return None
+
+
+def open_rc_line(command: str) -> bool:
+    """Whether a Bash line is exactly one `qg rc show|review|propose` command, as exact_qg_arguments reads it:
+    no `$`, backtick, backslash or newline, and no shell operator or redirection outside quotes, so its quoted
+    arguments may name releases/ or rc/ without writing them."""
+    if re.search(r"[$`\\\n]", command):
+        return False
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split, lexer.commenters = True, ""
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return False
+    if not tokens or any(set(t) <= set("();&|<>") for t in tokens):
+        return False
+    qg = exact_qg_arguments(tokens)
+    return qg is not None and rc_subcommand(qg) in RC_OPEN_SUBCOMMANDS
 
 
 def is_rc_ref(word: str) -> bool:
@@ -731,8 +809,6 @@ def rc_branch_action(command: str) -> bool:
 def bash_release_action(command: str) -> str | None:
     """What a Bash line does that only the release manager may do, read from its text whatever wraps it; else None."""
     for words in executed_commands(command):
-        if os.path.basename(words[0]) == DEPLOY_SCRIPT:
-            return f"run `{DEPLOY_SCRIPT}`"
         qg = qg_arguments(words)
         if qg is None:
             continue
@@ -740,6 +816,11 @@ def bash_release_action(command: str) -> str | None:
             return "run `qg verify --release` or `qg verify` with QA"
         if qg[:1] == ["check"] and any(w.startswith("--unverified") for w in qg):
             return "run `qg check --unverified`"
+        rc = rc_subcommand(qg)
+        if rc is not None and rc not in RC_OPEN_SUBCOMMANDS:
+            return f"run `qg rc {rc}`"
+    if open_rc_line(command):
+        return None
     if rc_branch_action(command):
         return "create, push, move or delete an `rc/` branch"
     if "releases/" in command and RELEASE_WRITE.search(command):
@@ -752,8 +833,10 @@ def release_denial(what: str, session: str) -> dict:
     return deny(
         f"Only the release manager session may {what} in this repository (it releases through RCs; its "
         f"`.qg/verify.json` has `release_branches`). This session ({session}) is not the release manager. Instead: "
-        f"finish your work on your own branch, check it with `qg lite`, merge it into master, and tell the release "
-        f"manager what landed; it writes the RC file, verifies with QA, cuts `rc/` branches and deploys. If this "
+        f"finish your work on your own branch, check it with `qg lite`, merge it into master, and hand it in with "
+        f"`qg rc propose TITLE --phase PRD:PHASE --plan PATH` (or `--no-qa REASON`); `qg rc show` and `qg rc review` "
+        f"read the RC. The release manager runs the other `qg rc` commands, verifies with QA, cuts `rc/` branches and "
+        f"deploys. If this "
         f"session should be the release manager, ask the operator to type `! {CLAIM_COMMAND} {session}`."
     )
 
@@ -784,9 +867,14 @@ def check_release(tool: str, tool_input: dict, cwd: str, session: str) -> dict |
     what = bash_release_action(command)
     visited = visited_directories(command, cwd)
     repos = [top for top in (repo_top(d) for d in visited or []) if top is not None]
-    if not what and RC_HEAD_WRITE.search(command) and any(on_rc_branch(d) for d in [Path(cwd), *repos]):
+    if not what and not open_rc_line(command) and RC_HEAD_WRITE.search(command) and any(on_rc_branch(d) for d in [Path(cwd), *repos]):
         what = "push, commit to, reset, merge into or rebase an `rc/` branch"
-    if not what or session == release_manager():
+    if session == release_manager():
+        return None
+    if not what:
+        named = [resolve(p, cwd).resolve() for p in [cwd, *command_paths(command, cwd)]] + list(visited or [])
+        what = deploy_action(command, [top for top in map(repo_top, named) if top is not None])
+    if not what:
         return None
     if visited is None:
         return release_denial(what, session)

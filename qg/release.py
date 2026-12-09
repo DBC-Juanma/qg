@@ -1,4 +1,5 @@
-"""A release run: shared stages once, one QA run per phase, one verdict, failures with owners."""
+"""A release run: shared stages once, then the QA of every phase walked by the release run itself
+on one QA stack, each recorded as the phase's own run; one verdict, failures with owners."""
 
 import json
 import re
@@ -18,6 +19,7 @@ NO_CHANGE_FLOW = "plan:no user-facing change"
 PLAN_PREFIX = "plan:"
 RETEST = re.compile(r"^retest (\S+)$")
 WALK_RESULTS = ("walked", "failed")
+QA_WALK = "qa-walk"
 
 
 def split_phase(text: str) -> tuple[str, str]:
@@ -39,29 +41,6 @@ def children(parent_id: str) -> list[RunState]:
     return sorted(found, key=lambda run: run.id)
 
 
-def fail_fast(parent: RunState, stage: str) -> list[str]:
-    """Cancels the still-queued phase runs of a release whose shared `stage` failed.
-
-    The release can no longer be READY, so a phase run that has not started would only spend
-    an hour of QA. Running phase runs are left alone. Returns the ids that were cancelled.
-    """
-    reason = f"release {parent.id}: shared stage {stage} failed"
-    dropped = []
-
-    def drop(state: RunState) -> None:
-        """Cancels the phase run when it is still queued."""
-        if state.status == "queued":
-            state.status = "cancelled"
-            state.ended = now_iso()
-            state.error = reason
-            dropped.append(state.id)
-
-    for kid in children(parent.id):
-        if kid.status == "queued":
-            queue.update(kid.id, drop)
-    return dropped
-
-
 def phase_label(run: RunState) -> str:
     """Returns `F01·P1`, the phase of a phase run's cycle."""
     cycle = cycles.load(run.cycle)
@@ -80,6 +59,31 @@ def _by_phase(
     for kid in kids:
         by_label.setdefault(phase_label(kid), []).append(kid)
     return labels, by_label
+
+
+def progress(parent: RunState, runs: list[RunState]) -> str:
+    """Returns how far release `parent` walked its phases, from `runs`: `phases 3/14 walked, now
+    AF·P4`. A phase is walked once none of its runs waits in the queue, the one walked now aside:
+    the phase run started last of those running (a walked phase stays running until its probe)."""
+    kids = [run for run in runs if run.release == parent.id and run.mode == "phase"]
+    labels, by_label = _by_phase(parent, kids)
+    running = [kid for kid in kids if kid.status == "running"]
+    now = phase_label(max(running, key=lambda kid: (kid.started or "", kid.id))) if running else ""
+    walked = [
+        label
+        for label in labels
+        if label != now
+        and by_label.get(label)
+        and all(kid.status != "queued" for kid in by_label[label])
+    ]
+    told = f"phases {len(walked)}/{len(labels)} walked"
+    return f"{told}, now {now}" if now else told
+
+
+def unqueued(parent: RunState) -> list[str]:
+    """Returns the labels of the phases a release declared that have no phase run yet."""
+    labels, by_label = _by_phase(parent, children(parent.id))
+    return [label for label in labels if label not in by_label]
 
 
 def is_plan(flow: str) -> bool:
@@ -198,11 +202,14 @@ def integrity(parent: RunState, kids: list[RunState], problems: Problems) -> lis
     the release's own repo and tree, trusted, with reused stages that stand (`problems` returns
     why a run's provenance fails). No phases declared, a phase with no run or with several, or a
     run of an undeclared phase is a problem too. A phase run that was cancelled or whose QA did
-    not pass is only incomplete (see `qa_stage`).
+    not pass is only incomplete (see `qa_stage`). A walk of the phases that crashed (its
+    `QA_WALK` stage failed) blocks with its error.
     """
+    walk = parent.stages.get(QA_WALK)
+    crashed = [f"{QA_WALK}: {walk.summary}"] if walk is not None and walk.status == "failed" else []
     labels, by_label = _by_phase(parent, kids)
     if not labels:
-        return ["the release declares no phases"]
+        return [*crashed, "the release declares no phases"]
     bad = []
     unwalked = []
     for label in labels:
@@ -217,12 +224,12 @@ def integrity(parent: RunState, kids: list[RunState], problems: Problems) -> lis
                 unwalked.append((label, _incomplete(current) or "nothing walked"))
     bad += [f"{label} (not declared)" for label in by_label if label not in labels]
     reasons = [f"phase runs that do not count: {', '.join(bad)}"] if bad else []
-    return reasons + ([f"no QA: {_grouped(unwalked)}"] if unwalked else [])
+    return crashed + reasons + ([f"no QA: {_grouped(unwalked)}"] if unwalked else [])
 
 
 def _grouped(items: list[tuple[str, str]]) -> str:
     """Returns phases with their reasons, one entry per reason: `F02·P1 (why)` when it is the only
-    one, `22 phases (why): BUG·P1, BUG·P2, …` when several share it (a fail-fast cancels many)."""
+    one, `22 phases (why): BUG·P1, BUG·P2, …` when several share it (one cause often stops many)."""
     by_reason: dict[str, list[str]] = {}
     for label, why in items:
         by_reason.setdefault(why, []).append(label)
@@ -259,9 +266,11 @@ def unwalked(run: RunState) -> str:
 def retry(state: RunState, request: Request | None) -> str | None:
     """Queues the one automatic retry of a phase run whose QA walked nothing; returns its id.
 
-    Only a first attempt is retried, never a cancelled one, nor one whose release was cancelled
-    or already failed a shared stage (it cannot be READY). The retry is a fresh walk (no reuse) of
-    the same plan, a retest of `state` in the same cycle and release.
+    Only a first attempt is retried, never a cancelled one, and only while its release run is
+    still walking its phases: the release walks the retry as one more pass on the same stack
+    (see `executor._release_qa`); a release that failed a shared stage still gets its QA
+    findings. The retry is a fresh walk (no reuse) of the same plan, a retest of `state` in the
+    same cycle and release.
     """
     if request is None or request.mode != "phase" or request.retest_of:
         return None
@@ -269,11 +278,10 @@ def retry(state: RunState, request: Request | None) -> str | None:
         return None
     if walked(state) or not paths.state_file(request.release).exists():
         return None
-    parent = queue.load(request.release)
-    failed = any(parent.stages.get(name, StageState()).status == "failed" for name in SHARED)
-    if parent.status == "cancelled" or failed:
+    held = queue.load(request.release)
+    if held.status != "running" or held.cancel_requested:
         return None
-    run_id = paths.new_run_id(request.release)
+    run_id = paths.new_run_id(state.id)
     plan = paths.plan_file(state.id)
     own = request.plan == str(plan)
     again = replace(
@@ -338,12 +346,13 @@ def graft(parent: RunState) -> list[str]:
 def sync(run_id: str) -> list[str]:
     """Propagates a finished run through its release; returns the runs whose report changed.
 
-    A finished release run grafts its shared stages onto its phase runs; a finished phase run
-    changes its release run's QA, so the release report is rewritten.
+    A finished release run grafts its shared stages onto its phase runs, which changes their
+    verdicts in its own phases table too; a finished phase run changes its release run's QA, so
+    the release report is rewritten.
     """
     state = queue.load(run_id)
     if state.mode == "release" and state.status in queue.FINISHED:
-        return graft(state)
+        return [*graft(state), state.id]
     if state.mode == "phase" and paths.state_file(state.release).exists():
         parent = queue.load(state.release)
         if parent.status in queue.FINISHED:
@@ -387,15 +396,22 @@ def rerun_passed(label: str) -> bool:
     return label.startswith(("flaky 0/", "intermitente 0/"))
 
 
-def phases_table(state: RunState, verdict: Callable[[RunState], str]) -> list[str]:
-    """Returns the report lines of a release run: one row per phase with its run and results."""
-    lines = ["", "## Phases", "", "| phase | run | QA | verdict |", "|---|---|---|---|"]
+def phases_table(
+    state: RunState,
+    verdict: Callable[[RunState], str],
+    counts: Callable[[RunState], dict[str, int]],
+) -> list[str]:
+    """Returns the report lines of a release run: one row per phase with its run, results and
+    its open findings counted per severity, P0 to P3."""
+    lines = ["", "## Phases", "", "| phase | run | QA | verdict | P0 | P1 | P2 | P3 |"]
+    lines.append("|---|---|---|---|---|---|---|---|")
     for kid in children(state.id):
         qa = kid.stages.get("qa")
         stage = queue.stage_text(qa) if qa else kid.status
         if qa is not None and qa.reused_from:
             stage = f"{qa.status} (QA reused from run {qa.reused_from})"
-        lines.append(f"| {phase_label(kid)} | {kid.id} | {stage} | {verdict(kid)} |")
+        counted = " | ".join(str(n) for n in counts(kid).values())
+        lines.append(f"| {phase_label(kid)} | {kid.id} | {stage} | {verdict(kid)} | {counted} |")
     return lines
 
 

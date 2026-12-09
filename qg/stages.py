@@ -2,6 +2,7 @@
 
 import fnmatch
 import json
+import math
 import os
 import re
 import shlex
@@ -38,6 +39,13 @@ CARGO_RESULT = re.compile(
     r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored;", re.MULTILINE
 )
 CARGO_FAILURE = re.compile(r"^test (\S.*?) \.\.\. FAILED$", re.MULTILINE)
+PLAYWRIGHT_TOOK = re.compile(
+    r"^\s+[✓✘]\s+\d+ (\[[^\]]+\] › (\S+?):\d+:\d+ › .*?)(?: \(retry #\d+\))?"
+    r" \((\d+(?:\.\d+)?)(ms|s|m)\)\s*$"
+)
+UNIT_SECONDS = {"ms": 0.001, "s": 1.0, "m": 60.0}
+PLAYWRIGHT_SLACK = 1.5
+PLAYWRIGHT_BOOT_MINUTES = 5
 
 
 @dataclass(frozen=True)
@@ -74,6 +82,7 @@ class StageResult:
     specs: list[str]
     flows: list[str]
     flakes: dict[str, str] = field(default_factory=dict)
+    outcomes: dict[str, str] = field(default_factory=dict)
 
 
 def _count(counts: str, word: str) -> int:
@@ -191,25 +200,39 @@ SPEC_SUFFIXES = (".spec.ts", ".spec.js", ".spec.mjs")
 
 
 def select_specs(
-    cfg: Config, repo: str, sha: str, exists: Callable[[str], bool], everything: bool = False
+    cfg: Config,
+    repo: str,
+    sha: str,
+    changed: list[str],
+    exists: Callable[[str], bool],
+    everything: bool = False,
 ) -> Selection:
     """Returns the critical specs, every changed spec, and those the surface map ties to the
-    changed files.
+    `changed` paths (the run's change: base..sha and the branch diff, git.change_paths).
 
-    `everything` (the nightly run) takes every entry's specs, changed or not.
+    `everything` (the nightly run) takes every entry's specs, changed or not. A critical or mapped
+    spec missing from the commit is never dropped silently: it is named in the notes.
     """
-    candidates = list(cfg.playwright.critical)
+    if everything:
+        changed = []
+    critical = list(cfg.playwright.critical)
+    mapped: list[str] = []
     flows: list[str] = []
-    changed = [] if everything else git.changed_files(repo, sha)
-    candidates.extend(name for name in changed if name.endswith(SPEC_SUFFIXES))
-    entries = surfaces(cfg, repo, sha)
-    if entries:
-        for entry in entries:
-            if everything or touches(entry, changed):
-                candidates.extend(entry.specs)
-                flows.extend(entry.flows)
+    for entry in surfaces(cfg, repo, sha):
+        if everything or touches(entry, changed):
+            mapped.extend(entry.specs)
+            flows.extend(entry.flows)
+    edited = [name for name in changed if name.endswith(SPEC_SUFFIXES)]
+    named = [*critical, *mapped]
+    candidates = [*critical, *edited, *mapped]
     specs = [spec for spec in dict.fromkeys(candidates) if exists(spec)]
-    return Selection(specs, list(dict.fromkeys(flows)))
+    missing = [spec for spec in dict.fromkeys(named) if spec not in specs]
+    notes = (
+        (f"{len(missing)} mapped spec(s) not in {sha[:12]}, not run: {', '.join(missing)}",)
+        if missing
+        else ()
+    )
+    return Selection(specs, list(dict.fromkeys(flows)), notes=notes)
 
 
 def select_tests(
@@ -236,6 +259,45 @@ def select_tests(
     return Selection(
         found.labels, [], tuple(found.commands), tuple(found.notes), tuple(found.problems)
     )
+
+
+def spec_seconds(log: Path, longest: float) -> dict[str, float]:
+    """Returns the seconds each spec's tests took in a Playwright log, by the path it printed;
+    a test printed many times (retries) counts once at its longest, and a test said to take over
+    `longest` seconds (its stage's timeout) is forged and left out."""
+    tests: dict[str, tuple[str, float]] = {}
+    if not log.is_file():
+        return {}
+    for line in ANSI.sub("", log.read_text(errors="replace")).splitlines():
+        took = PLAYWRIGHT_TOOK.match(line)
+        if took:
+            seconds = float(took.group(3)) * UNIT_SECONDS[took.group(4)]
+            held = tests.get(took.group(1), (took.group(2), 0.0))[1]
+            if held <= seconds <= longest:
+                tests[took.group(1)] = (took.group(2), seconds)
+    found: dict[str, float] = {}
+    for spec, seconds in tests.values():
+        found[spec] = found.get(spec, 0.0) + seconds
+    return found
+
+
+def playwright_minutes(cfg: Config, specs: list[str], measured: dict[str, float]) -> int:
+    """Returns the Playwright stage's limit: its timeout, or the slowest shard's measured minutes
+    with slack and boot when more; a spec never measured counts the mean of those measured."""
+    floor = cfg.timeouts["playwright"]
+    own = {
+        spec: next((v for k, v in measured.items() if spec == k or spec.endswith(f"/{k}")), None)
+        for spec in specs
+    }
+    known = [seconds for seconds in own.values() if seconds is not None]
+    if not known:
+        return floor
+    mean = sum(known) / len(known)
+    slowest = max(
+        sum(mean if own[spec] is None else own[spec] for spec in group)
+        for group in split_specs(specs, cfg.playwright.shards)
+    )
+    return max(floor, math.ceil(slowest / 60 * PLAYWRIGHT_SLACK) + PLAYWRIGHT_BOOT_MINUTES)
 
 
 def split_specs(specs: list[str], shards: int) -> list[list[str]]:
@@ -427,15 +489,21 @@ def merge_stress(results: list[StageResult], specs: list[str], flows: list[str])
 
 
 def run_stress(
-    sandbox: Sandbox, cfg: Config, selection: Selection | None, passes: int
+    sandbox: Sandbox,
+    cfg: Config,
+    selection: Selection | None,
+    passes: int,
+    limit: int | None = None,
 ) -> StageResult:
     """Runs the whole Playwright stage `passes` times on the sandbox and merges the passes."""
-    results = [run_stage(sandbox, cfg, "playwright", selection) for _ in range(passes)]
+    results = [run_stage(sandbox, cfg, "playwright", selection, limit) for _ in range(passes)]
     first = results[0]
     return merge_stress(results, first.specs, first.flows)
 
 
-def _run_shards(sandbox: Sandbox, cfg: Config, specs: list[str], flows: list[str]) -> StageResult:
+def _run_shards(
+    sandbox: Sandbox, cfg: Config, specs: list[str], flows: list[str], limit: int | None = None
+) -> StageResult:
     """Runs the Playwright specs as shards at once, each on its own ports, database and log."""
     groups = split_specs(specs, cfg.playwright.shards)
     boxes = [sandbox.for_shard(index, cfg.playwright.shards) for index in range(len(groups))]
@@ -449,7 +517,14 @@ def _run_shards(sandbox: Sandbox, cfg: Config, specs: list[str], flows: list[str
             (box.shard_dir / "tmp").mkdir(parents=True, exist_ok=True)
             log = paths.logs_dir(box.run_id) / f"playwright-shard{index}.log"
             results[index] = run_commands(
-                box, cfg, "playwright", (cfg.playwright.run,), groups[index], flows, log
+                box,
+                cfg,
+                "playwright",
+                (cfg.playwright.run,),
+                groups[index],
+                flows,
+                log,
+                limit=limit,
             )
         except BaseException as exc:
             errors.append(exc)
@@ -473,8 +548,14 @@ def _run_shards(sandbox: Sandbox, cfg: Config, specs: list[str], flows: list[str
     return merge_shards(done, specs, flows, cfg.playwright.shards)
 
 
-def run_stage(sandbox: Sandbox, cfg: Config, name: str, selection: Selection | None) -> StageResult:
-    """Runs stage `name`'s commands in the sandbox and returns its outcome."""
+def run_stage(
+    sandbox: Sandbox,
+    cfg: Config,
+    name: str,
+    selection: Selection | None,
+    limit: int | None = None,
+) -> StageResult:
+    """Runs stage `name`'s commands in the sandbox within `limit` minutes (else its timeout)."""
     specs = selection.specs if selection else []
     flows = selection.flows if selection else []
     if selection and selection.problems:
@@ -483,14 +564,14 @@ def run_stage(sandbox: Sandbox, cfg: Config, name: str, selection: Selection | N
         if not specs:
             return StageResult("skipped", "no specs", [], [], [], flows)
         if cfg.playwright.shards > 1:
-            return _run_shards(sandbox, cfg, specs, flows)
+            return _run_shards(sandbox, cfg, specs, flows, limit)
         templates: tuple[str, ...] = (cfg.playwright.run,)
     else:
         templates = (*cfg.commands(name), *(selection.commands if selection else ()))
     if not templates:
         return StageResult("passed", "no commands", [], [], [], [])
     log = paths.logs_dir(sandbox.run_id) / f"{name}.log"
-    return run_commands(sandbox, cfg, name, templates, specs, flows, log, selection)
+    return run_commands(sandbox, cfg, name, templates, specs, flows, log, selection, limit)
 
 
 def run_commands(
@@ -586,10 +667,14 @@ LABELS_FILE = ".qg-battery-labels.json"
 
 @dataclass(frozen=True)
 class Outcome:
-    """One scenario of a battery run: PASS, FAIL or INFRA, and why."""
+    """One scenario of a battery run: PASS, FAIL or INFRA, and why; optionally when it ran
+    (ISO times) and the conversation ids it used, which tie its log lines to it."""
 
     status: str
     reason: str = ""
+    started: str = ""
+    ended: str = ""
+    conversations: tuple[str, ...] = ()
 
 
 UNKNOWN_DIFF = "no base to diff against"
@@ -603,19 +688,60 @@ def battery_paths(battery: Battery, changed: list[str] | None) -> list[str]:
     return affected.touching(changed, battery.paths)
 
 
+RELEASE_UNMAPPED = (
+    "skipped: a release runs only the scenarios stages.battery.scenarios maps to the change, "
+    "and this project maps none; run them on demand with qg battery <repo> <sha> --scenarios ..."
+)
+
+
+def mapped_scenarios(battery: Battery, changed: list[str] | None) -> list[str]:
+    """Returns the scenario ids `battery.scenarios` maps to the `changed` paths, in map order,
+    once each; none when nothing is mapped or the diff is unknown (`changed` None)."""
+    if changed is None:
+        return []
+    found = [
+        ident
+        for glob, ids in battery.scenarios
+        if affected.touching(changed, (glob,))
+        for ident in ids
+    ]
+    return list(dict.fromkeys(found))
+
+
+def release_battery_skip(battery: Battery, changed: list[str] | None) -> str:
+    """Returns why a release's battery stage is skipped (its summary), empty when the change
+    maps to scenarios. A skipped battery passes: a missing battery never fails a release."""
+    if not battery.scenarios:
+        return RELEASE_UNMAPPED
+    if mapped_scenarios(battery, changed):
+        return ""
+    touched = battery_paths(battery, changed)
+    return (
+        f"skipped: no scenario of stages.battery.scenarios maps to the {len(touched)} agent "
+        "path(s) changed; run them on demand with qg battery <repo> <sha> --scenarios ..."
+    )
+
+
+ATTEMPTS_FILE = "battery-attempts.jsonl"
+
+
 def battery_attempt(
     sandbox: Sandbox,
     cfg: Config,
     log: Path,
     died: Callable[[], str],
     check: Callable[[], None] = lambda: None,
+    stack_log: Path | None = None,
 ) -> Callable[[list[str] | None], dict[str, Outcome]]:
     """Returns the attempt run_battery calls: it runs the battery's `run`, or its `rerun` with
     `{scenarios}` the asked ids, on the sandbox in the tests lane, and reads the result file,
     removed before and after so no attempt reads another's. `died` tells why the stack is gone;
     a dead stack raises StackFailure, never a verdict. `check` probes the stack's dependencies and
     raises when one fails; it runs after an attempt that left no result, passed nothing or ran
-    under half of the scenarios asked, so no label comes from an attempt on a broken dependency."""
+    under half of the scenarios asked, so no label comes from an attempt on a broken dependency.
+    Each attempt that read a result appends to ATTEMPTS_FILE beside `log` the ids it asked, the
+    byte ranges it wrote to `log` and `stack_log`, and each scenario's times and conversations,
+    which tie a scenario's log lines to it in the report (qg.loop_context)."""
     battery = cfg.battery
     assert battery is not None
     target = sandbox.src / battery.result
@@ -623,6 +749,7 @@ def battery_attempt(
     def attempt(ids: list[str] | None) -> dict[str, Outcome]:
         """Runs the whole battery, or the scenarios `ids`, and returns their outcomes."""
         target.unlink(missing_ok=True)
+        marks = [_size(log), _size(stack_log)]
         template = battery.run
         if ids is not None:
             template = fill(battery.rerun, {"scenarios": shlex.quote(",".join(ids))})
@@ -638,6 +765,18 @@ def battery_attempt(
                 raise
         finally:
             target.unlink(missing_ok=True)
+        record = {
+            "ids": ids,
+            "log": [marks[0], _size(log)],
+            "stack": [marks[1], _size(stack_log)],
+            "scenarios": {
+                key: {"started": o.started, "ended": o.ended, "conversations": list(o.conversations)}
+                for key, o in outcomes.items()
+                if o.started or o.conversations
+            },
+        }
+        with (log.parent / ATTEMPTS_FILE).open("a") as handle:
+            handle.write(json.dumps(record) + "\n")
         ran = [key for key in outcomes if ids is None or key in ids]
         if not any(o.status == "PASS" for o in outcomes.values()) or (
             ids is not None and len(ran) * 2 < len(ids)
@@ -646,6 +785,11 @@ def battery_attempt(
         return outcomes
 
     return attempt
+
+
+def _size(path: Path | None) -> int:
+    """Returns the size in bytes of `path`, 0 when it is None or absent."""
+    return path.stat().st_size if path is not None and path.is_file() else 0
 
 
 def battery_gate(
@@ -692,7 +836,15 @@ def read_battery(path: Path) -> dict[str, Outcome]:
         reason = body.get("reason", "") if isinstance(body, dict) else None
         if status not in OUTCOMES or not isinstance(reason, str):
             raise ValueError(f"{path}: scenario {key}: expected status in {OUTCOMES} and a reason")
-        found[key] = Outcome(status, reason)
+        started, ended = body.get("started", ""), body.get("ended", "")
+        conversations = body.get("conversations", [])
+        if not (isinstance(started, str) and isinstance(ended, str)) or not (
+            isinstance(conversations, list) and all(isinstance(c, str) for c in conversations)
+        ):
+            raise ValueError(
+                f"{path}: scenario {key}: started and ended are ISO times, conversations a list"
+            )
+        found[key] = Outcome(status, reason, started, ended, tuple(conversations))
     return found
 
 
@@ -706,14 +858,31 @@ def battery_label(first: Outcome, reruns: list[Outcome]) -> str:
     return flake_label(failed, len(judged))
 
 
+def repeat_label(outcomes: list[Outcome]) -> str:
+    """Returns the label of a scenario run several times: `infra` when it never failed but on
+    infrastructure, else `always fails` or `flaky k/N` over the passes that were not INFRA."""
+    judged = [outcome for outcome in outcomes if outcome.status != "INFRA"]
+    failed = sum(outcome.status == "FAIL" for outcome in judged)
+    if not failed:
+        return INFRA
+    return flake_label(failed, len(judged))
+
+
 def run_battery(
     battery: Battery,
     changed: list[str] | None,
     attempt: Callable[[list[str] | None], dict[str, Outcome]],
     gate: Callable[[dict[str, object]], tuple[int, list[str]]] | None = None,
     protected_tip: bool = False,
+    ids: list[str] | None = None,
+    repeat: int = 1,
+    why: str = "",
 ) -> StageResult:
     """Runs the battery when `changed` touches the agent, reruns what did not pass and judges it.
+    `ids` runs only those scenarios (a release's mapped ones, an on-demand run's asked ones),
+    whatever `changed` touches. `repeat` > 1 runs them that many times and labels each from all
+    its passes (`always fails`, `flaky k/N`, `infra`), with no further reruns. `why` says in the
+    summary why those ids ran (default: mapped to the agent paths changed).
 
     `attempt(None)` runs the whole battery, `attempt(ids)` only those scenarios; each returns the
     outcome per scenario. Every scenario that did not pass runs `battery.reruns` more times; a
@@ -728,18 +897,30 @@ def run_battery(
     stage fails, for a baseline that no longer names the scenarios (renamed ids) judges nothing.
     """
     touched = battery_paths(battery, changed)
-    if not touched:
+    if not touched and ids is None:
         return StageResult("passed", BATTERY_SKIPPED, [], [], [], [])
-    first = attempt(None)
+    first = attempt(ids)
     if not first:
         return StageResult("failed", "the battery's result holds no scenario", [], [], [], [])
-    again = [key for key, outcome in first.items() if outcome.status != "PASS"]
-    seen: dict[str, list[Outcome]] = {key: [] for key in again}
-    for _ in range(battery.reruns if again else 0):
+    extra = [attempt(ids) for _ in range(repeat - 1)]
+    seen: dict[str, list[Outcome]] = {
+        key: [more.get(key, Outcome("FAIL", MISSING)) for more in extra] for key in first
+    }
+    again = [
+        key
+        for key, outcome in first.items()
+        if outcome.status != "PASS" or any(o.status != "PASS" for o in seen[key])
+    ]
+    for _ in range(battery.reruns if again and repeat == 1 else 0):
         answer = attempt(again)
         for key in again:
             seen[key].append(answer.get(key, Outcome("FAIL", MISSING)))
-    labels = {key: battery_label(first[key], seen[key]) for key in again}
+    labels = {
+        key: repeat_label([first[key], *seen[key]])
+        if repeat > 1
+        else battery_label(first[key], seen[key])
+        for key in again
+    }
     reasons = {
         key: next(
             (o.reason for o in [first[key], *seen[key]] if o.status != "PASS" and o.reason),
@@ -755,10 +936,13 @@ def run_battery(
     ]
     infra = [f"{key}: {reasons[key]}" for key, label in labels.items() if label == INFRA]
     passed = len(first) - len(again)
+    scope = f"{len(touched)} agent path(s)"
+    if ids is not None:
+        scope = f"the {len(ids)} scenario(s) {why or f'mapped to {scope}'} ({', '.join(ids)})"
     parts = [
-        f"battery on {len(touched)} agent path(s): {len(first)} scenario(s), {passed} passed, "
+        f"battery on {scope}: {len(first)} scenario(s), {passed} passed, "
         f"{len(failures)} always fails, {len(flaky)} flaky, {len(infra)} infra "
-        f"({battery.reruns} reruns)"
+        + (f"({repeat} passes)" if repeat > 1 else f"({battery.reruns} reruns)")
     ]
     if flaky:
         parts.append(f"flaky: {'; '.join(flaky)}")
@@ -787,4 +971,5 @@ def run_battery(
                 f"{', '.join(failing)}"
             ][:MAX_FAILURES]
     status = "failed" if failures else "passed"
-    return StageResult(status, "; ".join(parts), failures, [], [], [], labels)
+    outcomes = {key: labels.get(key, PASSED) + f": {reasons.get(key, '')}" for key in first}
+    return StageResult(status, "; ".join(parts), failures, [], [], [], labels, outcomes)

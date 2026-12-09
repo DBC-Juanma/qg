@@ -82,6 +82,18 @@ class Sandbox:
     shards: int = 1
     serial: "itertools.count[int]" = field(default_factory=itertools.count)
     base: str = ""
+    host: str = ""
+
+    @property
+    def owner(self) -> str:
+        """Returns the run whose sandbox this is: its scopes, containers and placeholders are
+        named after it, even when the records belong to another run (see `for_run`)."""
+        return self.host or self.run_id
+
+    def for_run(self, run_id: str) -> "Sandbox":
+        """Returns the same sandbox keyed by run `run_id` for its records (findings, probes),
+        its processes, containers and placeholders still this sandbox's own."""
+        return replace(self, run_id=run_id, host=self.owner)
 
     def wrap(self, scope: str, argv: list[str], expendable: bool = False) -> list[str]:
         """Returns `argv` run inside its own systemd scope with the limits of `scope`, its
@@ -90,7 +102,7 @@ class Sandbox:
         The scopes are the run's cgroups: setup, static, tests, qa_stack and qa_agent.
         """
         cpu, memory = self.limits[scope]
-        scope_argv = proc.scoped(self.run_id, scope, cpu, memory, next(self.serial))
+        scope_argv = proc.scoped(self.owner, scope, cpu, memory, next(self.serial))
         return [*scope_argv, *(proc.expendable() if expendable else []), *argv]
 
     def for_qa(self) -> "Sandbox":
@@ -138,18 +150,18 @@ class Sandbox:
     def pg_container(self) -> str:
         """Returns the name of this lane's Postgres container."""
         if self.lane == "qa":
-            return f"qg-{self.run_id}-qapg"
+            return f"qg-{self.owner}-qapg"
         if self.shard:
-            return f"qg-{self.run_id}-pg{self.shard}"
-        return f"qg-{self.run_id}-pg"
+            return f"qg-{self.owner}-pg{self.shard}"
+        return f"qg-{self.owner}-pg"
 
     def container_name(self, name: str) -> str:
         """Returns the docker name of this lane's verify.json container `name`."""
         if self.lane == "qa":
-            return f"qg-{self.run_id}-qa-{name}"
+            return f"qg-{self.owner}-qa-{name}"
         if self.shard:
-            return f"qg-{self.run_id}-{name}-{self.shard}"
-        return f"qg-{self.run_id}-{name}"
+            return f"qg-{self.owner}-{name}-{self.shard}"
+        return f"qg-{self.owner}-{name}"
 
     def container_port(self, name: str) -> int:
         """Returns the host port of this lane's verify.json container `name`."""
@@ -160,7 +172,7 @@ class Sandbox:
         """Returns the placeholder values every command may use; a sandbox without ports (`qg
         lite`) has none of the port, database URL, container or stack placeholders."""
         common = {
-            "run_id": self.run_id,
+            "run_id": self.owner,
             "src": str(self.src),
             "run_dir": str(self.run_dir),
         }

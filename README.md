@@ -1,5 +1,57 @@
 # qg
 
+qg checks every commit your coding agents write before it ships. A runner verifies the commit in its own sandbox:
+static analysis, an architecture-rules ratchet, the affected tests and Playwright, then a QA agent in a real browser.
+It ends with READY or NOT READY, and deploy scripts refuse a tree without a passing run.
+
+## Quick start
+
+qg's agents run your logged-in Claude Code (`claude` on `PATH`): they use your subscription's quota and need no API
+key. Linux only.
+
+**1. Install** qg, its analysis tools, the Claude Code plugin `qg` and the runner service. The installer never uses
+sudo; when a system package is missing, it ends with the exact command to run.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/DBC-Juanma/qg/main/install.sh | bash
+```
+
+**Or let a coding agent do it.** Paste this prompt into it:
+
+```
+Install qg (https://github.com/DBC-Juanma/qg) on this machine and activate it in this project:
+1. Run: curl -fsSL https://raw.githubusercontent.com/DBC-Juanma/qg/main/install.sh | bash
+2. If it ends listing missing system packages, show me the exact command it printed, wait for me to run it, then
+   run step 1 again.
+3. In this project's root run: qg setup --yes
+4. Tell me what qg detected, what it committed, and the verdict of the first qg lite.
+```
+
+**2. Activate** it in a project, from the project's root:
+
+```bash
+qg setup
+```
+
+The assistant checks the machine (`qg doctor`, stopping with the fix command when something fails), makes sure the
+runner service runs, prints what it detected (toolchains, tests, the proposed `.qg/verify.json`) and asks once
+`write and commit? [Y/n]`. Then it writes the files `qg init` proposes, commits exactly those as
+`qg: activate (qg setup)` on the current branch, runs `qg enable` and a first `qg lite`, and ends with:
+
+```
+== qg setup done
+detected  profile python-layered, python (uv), tests tests
+committed 3f1c2a9d0e7b on main: .qg/verify.json, CLAUDE.md, .qgignore
+lite      green
+```
+
+`--yes`, or a stdin that is not a terminal, answers the question with yes. qg reads `.qg/verify.json` only from the
+protected branch (master, else main): on another branch, setup says the config takes effect once merged there, and
+the first lite waits for that merge. Then use `qg lite` on every change and `qg verify` before a deploy; the skill
+`qg:qg` tells your agent which one when.
+
+## What qg is
+
 qg verifies one commit in its own sandbox before it is deployed. `qg verify` queues the commit; a runner daemon
 checks it out in an isolated worktree with cached dependencies, its own ports and a throwaway Postgres, runs the
 deterministic checks first (static analysis, an architecture-rules ratchet, the affected tests, Playwright) and, when
@@ -10,6 +62,7 @@ run. qg is an operator-driven gate for code written by coding agents: the agents
 Python 3.12, `uv`, no dependency but PyYAML. Linux only. This tool has no tests of its own, and nobody runs a
 repository's tests by hand: they run here, in the runner, once the operator activates it.
 
+- [Quick start](#quick-start)
 - [How it works](#how-it-works)
 - [What you need to make it work](#what-you-need-to-make-it-work)
 - [Troubleshooting](#troubleshooting)
@@ -128,14 +181,31 @@ on `PATH`.
 
 ### 2. Install qg
 
+The installer does this step, installs the Claude Code plugin `qg` and starts the runner service of step 3; then
+`qg setup` in a project does the rest of step 3 and steps 4 and 5 (see [Quick start](#quick-start)):
+
 ```bash
-uv tool install --editable --python 3.12 /path/to/qg   # puts qg in ~/.local/bin
-qg doctor                                              # docker, systemd-run, uv, git, claude, curl, state root, disk, ports, images
+curl -fsSL https://raw.githubusercontent.com/DBC-Juanma/qg/main/install.sh | bash
 ```
 
-`qg doctor` prints ok, warn or fail per item and exits 1 when any fails. It checks that a user scope with
-`CPUQuota` can be created, that the state root is writable, that 10 GiB are free on it and that ports of
-21000-21999 are free. `warn` is only the optional image tool.
+It runs as your user and never uses sudo. Run it again to update: it pulls the checkout with `git pull --ff-only`,
+reinstalls, and restarts an active runner when `qg status` shows every slot free; while a run is in flight it prints
+the restart command to run once idle. `QG_HOME` changes where the checkout lives, `QG_REPO` where it is cloned from. By hand, the same is:
+
+```bash
+git clone https://github.com/DBC-Juanma/qg ~/.local/share/qg
+uv tool install --editable --python 3.12 ~/.local/share/qg   # puts qg in ~/.local/bin
+~/.local/share/qg/workflow/bin/install                       # the Claude Code plugin qg, when claude is installed
+qg doctor                                                    # docker, systemd-run, bubblewrap, node, uv, git, claude, curl, state root, disk, ports, images
+```
+
+qg is installed editable because `qg init`, `qg rc` and `qg install-service` read `workflow/` and `systemd/`
+from the checkout. `qg doctor` prints ok, warn or fail per item and exits 1 when any fails. It checks that
+a user scope with `CPUQuota` can be created, that bubblewrap and node 18 or newer with npx are installed, that the
+state root is writable, that 10 GiB are free on it and that ports of 21000-21999 are free. After the table it prints
+`fix` lines for what failed: one `sudo apt install` (or `dnf install`, `pacman -S`) line with every missing package of
+this distribution, then the installers that are not packages (uv, Claude Code). `warn` is only the optional image
+tool.
 
 With an editable install, a commit to the qg checkout is live for every new `qg` command at once, but the runner
 daemon keeps the code it started with until it is restarted (see step 5).
@@ -158,9 +228,11 @@ turns the switch off again (a run in flight finishes); `qg status` then shows
 
 ```bash
 cd /path/to/repo
-qg init                 # writes .qg/verify.json, the note for coding agents and the qg skill; never commits
+qg init                 # writes .qg/verify.json, the note for coding agents and .qgignore; never commits
 qg init --dry-run       # only prints what it detected and what it would write
 ```
+
+`qg setup` runs both: the dry run, one question, then the write, and it commits exactly the files init wrote.
 
 `qg init` reads the git tree of the protected ref and detects the toolchains (uv by `uv.lock`, cargo by `Cargo.toml`, go by `go.mod`; none is required), ruff, the
 yarn packages, the test and unit-test directories, and the layers of the rules profile. For a repository without
@@ -325,11 +397,13 @@ Every command that takes a run id accepts a unique prefix. Run ids are `YYYYMMDD
 | `qg verify --feature TEXT [options]` | Queues a verification of one commit; see below. |
 | `qg verify --release --phases F01:P1,F02:P1 --plan-dir DIR [--ref] [--env] [--base]` | Queues one release: see [Release gate](#release-gate). `--feature` is not needed. |
 | `qg lite [--repo PATH] [--ref HEAD] [--since REF]` | Checks a commit now, in the foreground, with static, rules, the affected tests that need no database and the mutant hunt; exit 0 green, 1 red. Never queued and never a deploy verdict (see [Lite verification](#lite-verification)). |
+| `qg battery REPO REF --scenarios a,b [--repeat N] [--dry-run]` | Queues a run of only those battery scenarios (ids as `stages.battery.rerun` takes them) on the commit, through the runner's slots and locks: the qa boot, the `rerun` command, reruns of what did not pass, or with `--repeat N` (1-10) N passes labelled together. No gate, no base, no plan. Never a deploy gate, never blocks or supersedes a verification; its verdict is its battery stage alone. This is how scenarios a release does not map are run. |
 | `qg nightly [--repo] [--ref REF] [--feature nightly] [--simplify] [--since REF] [--dry-run]` | Queues every test of a commit (default: the protected master), no QA, no base. Never a deploy gate (`qg check` and reuse ignore it), never supersedes a verification and starts only when no verification waits. One a waiting verification cannot start beside is stopped and queued again (`preempted for run <id>; queued again as run <id>`) as often as that happens; the new run reuses only what its own earlier attempts passed and runs the rest, the stage it was stopped in included. `qg cancel` still cancels it for good. `--simplify`: see [Nightly simplify](#nightly-simplify). |
 | `qg wait <id> [--timeout S]` | Polls `state.json` every 5 s, one line per stage transition, and follows a run that ended `error` and was queued again to its retry. Exit 0 READY, 1 NOT READY, 2 cancelled, interrupted, superseded or error, 3 timeout, 4 while qg is paused. Cheap; if it dies the run goes on. |
+| (no command) verdict delivery | When a run's verdict is final (a release: once its phases' QA ended too), qg sends `qg run <id> (<repo> <branch> @ <sha>): <verdict>. Report: <path>` as a user message to the Claude session that queued it, over the `CLAUDE_CODE_MESSAGING_SOCKET` and `CLAUDE_CODE_MESSAGING_TOKEN` Claude Code gives its children (kept in the run's `requesters.json`, mode 600, never in the request or report; a release request that waited as a ticket keeps its requester until a release carries it). Every verdict line is also appended to `$QG_STATE_ROOT/verdicts.log`; a desktop alert is raised through gdbus as well, since an inbox accepts a line without confirming it was taken (a nightly run keeps its own alert). Sent once per run. |
 | `qg retest <id> [--allow-manual]` | Queues a new run for the same repo, branch tip and feature with `retest_of=<id>`. Never deduplicated, and nothing is reused. Not for a nightly run. |
 | `qg resume <id> [--allow-manual]` | Re-queues a cancelled, failed, interrupted or errored run for the same requested commit, base, plan and feature (`retest_of=<id>`), reusing every stage that passed (see [Stage reuse](#stage-reuse)). |
-| `qg cancel <id>` | Queued: cancelled at once. Running: stops the run's systemd scopes (SIGTERM to everything in them), tears the sandbox down, status `cancelled`. A release run's cancel cancels its phase runs. |
+| `qg cancel <id>` | Queued: cancelled at once. Running: stops the run's systemd scopes (SIGTERM to everything in them), tears the sandbox down, status `cancelled`. A release run's cancel cancels its phase runs: the queued ones at once, the one it walks when the release ends. |
 
 `qg verify` options:
 
@@ -406,29 +480,40 @@ What `qg verify` does:
 
 | Command | What it does |
 |---|---|
-| `qg init [--repo PATH] [--profile NAME] [--dry-run] [--no-baseline]` | Onboards or reforms a repository (see [Onboarding a repository](#onboarding-a-repository)). Dry run unless `--write`; never commits. |
+| `qg setup [--repo PATH] [--yes]` | Activates qg in a repository: `qg doctor` (stops on a failure), installs and starts the runner service unless it is active, prints what `qg init` detects and asks once `write and commit? [Y/n]`, writes init's files and commits exactly those as `qg: activate (qg setup)`, runs `qg enable` and a first `qg lite`, then prints what it detected, committed and the lite verdict. `--yes`, or a stdin that is not a terminal, means yes. On a branch other than the protected one it says the config takes effect once merged there, and lite waits for that merge. |
+| `qg init [--repo PATH] [--profile NAME] [--dry-run] [--no-baseline]` | Onboards or reforms a repository (see [Onboarding a repository](#onboarding-a-repository)). Writes its files unless `--dry-run`; never commits (`qg setup` does). |
 | `qg rules check --base SHA --head SHA [--repo PATH] [--config FILE]` | Prints the rule violations `--head` adds over `--base`, then one summary line. Exit 0 when it adds none, 1 otherwise. |
 | `qg rules baseline [--repo PATH] [--config FILE]` | Counts every violation at `HEAD`, per rule (with its change since the previous snapshot) and for the 20 files that hold most, and stores the snapshot. Reads git objects only. |
 | `qg simplify-queue [--repo] [--all] [--lens L] [--severity P0,P1]` | Lists what simplify passes and the audit left alone, to decide. |
 | `qg simplify-decide <S-id> accepted\|rejected --why TEXT [--repo]` | Decides a simplify queue item. |
 | `qg audit-rules` | Downloads the semgrep registry packs the nightly audit runs, replacing the ones it has. |
 
+**Release candidates** (`releases/rc-vNNN.md` and its inbox; every command takes `--repo`, and `--rc vNNN` where it names an RC, default the current one)
+
+| Command | What it does |
+|---|---|
+| `qg rc new` | Creates the next RC, carrying in the previous one's deferred items. |
+| `qg rc show [--json]` | Prints an RC: items, inbox, last run; `--json` prints the front matter. |
+| `qg rc add [TITLE] [--phase P] [--plan PATH] [--no-qa WHY] [--branch B] [--asked WHO] [--notes N] [--from-inbox N] [--next]` | Adds an item, or accepts inbox entry N; `--next` adds it to the next RC. |
+| `qg rc rm [ID] [--inbox N] [--reason WHY]` | Drops an item (it stays listed) or an inbox entry. |
+| `qg rc move ID [--reason WHY]` | Moves an item into the next RC. |
+| `qg rc set [ID] FIELD VALUE ... [--blocking N]` | Sets fields of an item, or of blocking row N. |
+| `qg rc propose TITLE [item flags]` | Proposes an item into the inbox; any session may. |
+| `qg rc review` | Lists the RC's problems without an LLM; exit 1 on any. |
+| `qg rc launch [--env prod] [--label WHO]` | Freezes the RC into `rc/vNNN` and queues its release. |
+| `qg rc sync` | Records the last run's verdict and triages its findings. |
+| `qg rc close [--deployed SHA --env ENV] [--abandon REASON]` | Sets the RC deployed, closed or abandoned. |
+
 **Operating**
 
 | Command | What it does |
 |---|---|
 | `qg status [--all]` | Enabled or paused, service state, the four slots, the queue with why each run waits, the last-deployed record per repo and env, and the last run per repo and branch (id, sha, env, verdict, open P0/P1, when, feature). |
-| `qg doctor` | Checks docker, systemd-run (a user scope with `CPUQuota`, `nice`, `ionice`, `choom`), uv, git, claude, curl, the state root, free disk (10 GiB), free ports (21000-21999) and the image tool. |
+| `qg doctor` | Checks docker, systemd-run (a user scope with `CPUQuota`, `nice`, `ionice`, `choom`), bubblewrap, node 18+ with npx, uv, git, claude, curl, the state root, free disk (10 GiB), free ports (21000-21999) and the image tool, then prints a `fix` line with the exact install command for what failed (apt, dnf or pacman). |
 | `qg enable` / `qg disable` | Create or remove `~/.local/state/qg/enabled`. |
 | `qg runner` | The daemon loop, in the foreground. systemd runs it. |
 | `qg install-service` | Copies `systemd/qg-runner.service` to `~/.config/systemd/user/`, records node and npx, runs `systemctl --user daemon-reload`. Enables and starts nothing. |
 | `qg prune [--dry-run]` | Deletes the bulk and logs of old finished runs, stale containers and caches (see [Resources and cleanup](#resources-and-cleanup)). The runner does it daily and when the disk is low. |
-| `qg shadow-report [--project] [--k 5] [--r 3] [--m 3]` | Counts the shadow window (`shadow.jsonl`) and says whether the cutover exit criterion holds. |
-
-**Forwarding.** `QG_BACKEND` selects the backend: `qg` (default) or an external release backend, to which
-`verify`, `wait`, `check`, `topics`, `topic-artifact` and `cycle-artifact` are forwarded (see `qg/shim.py`).
-`QG_SHADOW=1` makes `check`, `verify --release` and `wait` also compute the external
-backend's verdict and log both to `shadow.jsonl`.
 
 ### State
 
@@ -439,7 +524,7 @@ enabled  queue.lock  playwright.lock  qa-boot.lock  overrides.log  gate.log  dep
 runs/<id>/        request.json state.json plan.md report.md report.json findings.json qa.json logs/ executor.log src/
 cycles/<id>/      cycle.json page.html attempts/<run-id>.json topics/ topics.json thumbs/
 cache/venvs/<sha256(uv.lock)[:16]>   cache/node/<package>-<sha256(yarn.lock)[:16]>
-calibration/  simplify-queue/  audit/semgrep/  audit/ledger/  lite/  rules/  shadow.jsonl
+calibration/  simplify-queue/  audit/semgrep/  audit/ledger/  lite/  rules/
 ```
 
 ### verify.json
@@ -680,6 +765,8 @@ stays YAML, parsed strictly (no duplicate key, `<<` merge key, alias, anchor or 
 - `stages.playwright.shards`: optional: N > 1 runs the specs as N shards at once
 - `stages.qa.ready_marker`: optional: the stack log must also print this
 - `stages.qa.surfaces`: optional extra pages
+- `stages.qa.routes`: optional: a repo-relative route table (a JSON file, whose `/…` string values are
+  listed once each, or a text file, listed as it is) put in the charter's Where section
 - `stages.battery.gate`: optional: run after the reruns with `{labels}` the file
   `.qg-battery-labels.json` in the checkout, `{"protected_tip": bool, "scenarios": {id: {label,
   reason}}}` (label `passed`, `always fails`, `flaky k/N` or `infra`); its exit code is the stage's
@@ -688,6 +775,17 @@ stays YAML, parsed strictly (no duplicate key, `<<` merge key, alias, anchor or 
   the scenarios `always fail` or did not run and none of those ids is among the known ones, the stage fails saying the
   gate knew none of the failing ids (a renamed baseline judges nothing). A gate that prints no `known:` line is not
   second-guessed
+- `stages.battery.result`: the JSON object the battery writes, scenario id -> `{status: PASS|FAIL|INFRA, reason}`;
+  a scenario may add `started` and `ended` (ISO times) and `conversations` (ids its log lines carry). The reason's
+  `check@turn` items, and those times and ids (else the `(<N>s` duration of a battery.log line naming the
+  scenario), give the report's "What fails and why" section: per failing scenario or test the check and turn, the
+  error lines of its own log window, the commits since its last pass that touch its paths with the
+  `releases/rc-vNNN.md` rows naming them on a `rc/vNNN` branch, and caveats (no recorded pass, already failing on
+  the deployed sha). It is built once when the run ends (`failures.json`, and `failing` in report.json)
+- `stages.battery.scenarios`: optional: a map of path glob to the scenario ids `rerun` takes. A release (and its
+  retests) never runs the whole battery: it runs only the ids the globs map to the change, through `rerun`; with no
+  map, or nothing mapped, the stage passes as `skipped: ...` and never makes a release NOT READY. A plain
+  `qg verify` and the nightly run keep running the whole battery. Other scenarios run on demand with `qg battery`
 - `probe`: optional: the P0 probe and flip (needs affected.backend)
 - `probe.dir`: where the probe agent writes test_qg_<finding>.py
 - `probe.max_cost_usd`: per P0 and agent (probe, flip), across its attempts
@@ -738,9 +836,13 @@ stays YAML, parsed strictly (no duplicate key, `<<` merge key, alias, anchor or 
   each commit, that name a PRD by the project's branch convention (such as
   `["(?<![A-Z0-9])FIX\\d+-(?P<prd>[A-Z][A-Z0-9]*)(?![A-Z0-9])"]` for `FIX8-SALE`); a match attributes the commit
   to every phase cycle of that PRD when a release decides whether a phase's earlier QA still stands. Without
-  it a commit is attributed by a ticket tag (`YED-76·P1`), a `PRD-P1` or `PRD:P1` tag of a known phase, or a
+  it a commit is attributed by a ticket tag (`ABC-12·P1`), a `PRD-P1` or `PRD:P1` tag of a known phase, or a
   finding id; a commit attributed to none counts for every phase. Files under `releases/` and files the
   protected ref's `.qgignore` matches never count
+- `verify.deploy_command`: optional, with `verify.release_branches`: the script that deploys the project, as a
+  name or path (such as `scripts/deploy.sh`). qg itself never runs it; the `qg` Claude Code plugin's guard reads
+  it from the protected ref's `.qg/verify.json` and lets only the release manager session run a script with that
+  file name, whatever wraps it (`env`, `timeout`, `bash`, ...). Without it no script counts as the deploy
 - `services`: optional: systemd user units the app stacks need
 - `containers`: optional: throwaway containers per lane, started empty like Postgres
 - `containers.qdrant`: on the host network: the image is told its ports and bind address by env
@@ -945,9 +1047,14 @@ one release:
 - one release run (mode `release`, in the cycle `RELEASE-<sha12>`) with static, backend, frontend and the whole
   Playwright;
 - one QA-only run per phase (mode `phase`, the plan being `<dir>/F01-P1.md`), each an attempt of its own phase cycle
-  with its own QA, ACs and findings. They queue behind the release run, so under the memory admission they run as
-  the machine allows. When the release run finishes, its shared stages are copied onto every phase run as
-  `reused from <release run>`.
+  with its own QA, ACs and findings. The runner never starts one: the release run walks them all in one pass.
+  After its tests lane it boots the QA stack once on its own sandbox and walks each phase's
+  QA on it, one phase after another, each pass recorded on its phase run (charter, agent, evidence, findings,
+  `qa.json`, the slice of the stack log written while it walked as its `logs/qa-stack.log`) and the phase run
+  finalized as soon as its pass ends. A phase whose QA on an earlier commit still stands is closed with it and not
+  walked. The release's deadline grows by the QA lane (its setup, one boot, each pass) before the boot. A stack that
+  dies fails the phase it walked, and the release ends every phase run it left unwalked with that failure. When the
+  release run finishes, its shared stages are copied onto every phase run as `reused from <release run>`.
 
 There is **one verdict**: the release run's, judged on its stages plus the QA of every phase and every finding of the
 tree. A phase run is never accepted by `qg check` on its own, and `qg check` of the release closes every phase cycle.
@@ -1083,9 +1190,8 @@ change of the note reaches a repository by running `qg init` again. The note dep
 test file compiles and links the whole project (Rust) and the static stage compiles it with that tool (`cargo clippy`,
 `check` or `build`), it forbids running the tool by hand at all and names `qg lite`
 and `qg verify --no-qa`; elsewhere it allows running by hand only the test files the session wrote. A file that names
-the verify file outside that section is left alone. And it links the qg skill
-(`skills/qg/SKILL.md` of this checkout: which command to use when, how to follow a run, what each outcome asks of a
-coding agent) into `~/.claude/skills/qg` when it is not there; a different `qg` entry there is left alone. It ends with the next steps: commit to master, restart the runner if it
+the verify file outside that section is left alone. The qg skill (which command to use when, how to follow a run, what
+each outcome asks of a coding agent) ships with the `qg` Claude Code plugin; init does not install it. It ends with the next steps: commit to master, restart the runner if it
 predates the new keys, `qg lite`, `qg rules baseline`, `rules.enforce: true`.
 
 ### Architecture rules
@@ -1408,7 +1514,8 @@ means the policy is satisfied; otherwise NOT READY, with the reasons in the repo
 - A QA that walked nothing blocks (D12): a run, or a phase of a release, whose QA ended without walking a single flow
   of its plan (stack not ready, agent dead, account, cancelled) is NOT READY with `sin QA:` and the reason. A phase
   run of a release that ends so is retried once automatically (`release.retry`: a fresh walk of the same plan,
-  `retest_of` the first run; the release waits for it and the newest run of the chain stands for the phase). A QA
+  `retest_of` the first run, walked by the release as one more pass on the same stack while it still runs; the
+  newest run of the chain stands for the phase). A QA
   that walked part of its plan and then failed only warns: `QA incompleta` under "Avisos" (D9). A QA stage still
   pending or running blocks until it ends.
 - A release still blocks on its integrity: no phases declared, a declared phase with no run or several runs that are
@@ -1573,8 +1680,11 @@ Runs in the QA lane, after the tests lane has ended, only at a phase close or re
      or not reachable`, and a plan whose only flow is `plan:no user-facing change` is complete);
    - the turn, time and cost budget, and the order to rewrite `findings.json` after every topic, so a run stopped by
      a cap keeps its walk;
-   - the plan file (`--plan`, read from the sandbox when inside the repository), `git diff --stat` and the changed
-     files since the merge-base, the accounts and URLs (and `surfaces`), the project notes file;
+   - first, the phase's own plan (`--plan`, read from the sandbox when inside the repository, out of any generated
+     wrapper) or the generated topics, never the commit list, and which part of it is the walk (a section headed
+     with a walk or steps, else its first numbered list; a given plan with neither stops the pass); then the
+     accounts and URLs (with `surfaces`, the `routes` table and the twin origins), the `git diff --stat` summary
+     line and at most 100 changed files since the merge-base, the project notes file, and an end line;
    - "Journeys to walk": with a plan, none (Playwright covers the generic journeys; the agent walks only the plan
      topics); without one, the critical specs as journeys to walk by hand and the surface-map flows the diff touches.
      A journey with no `walked` entry is a P2 finding;

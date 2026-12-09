@@ -26,15 +26,16 @@ NPM = CACHE / "npm"
 ENABLED = STATE_ROOT / "enabled"
 OVERRIDES = STATE_ROOT / "overrides.log"
 GATE_LOG = STATE_ROOT / "gate.log"
-SHADOW = STATE_ROOT / "shadow.jsonl"
-SHADOW_PENDING = STATE_ROOT / "shadow-pending.jsonl"
 DEPLOYED = STATE_ROOT / "deployed.json"
 DEPLOYS = STATE_ROOT / "deploys.jsonl"
+LITE_LEDGER = STATE_ROOT / "lite.jsonl"
 ESCAPES = STATE_ROOT / "escapes.jsonl"
 BOARD = STATE_ROOT / "board.html"
 SETTINGS = STATE_ROOT / "settings.json"
 PENDING = STATE_ROOT / "pending-releases.json"
 PENDING_PLANS = STATE_ROOT / "pending-plans"
+RC_INBOX = STATE_ROOT / "rc-inbox"
+RC = STATE_ROOT / "rc"
 PORT_RANGE = range(21000, 22000)
 SERVICE_UNIT = "qg-runner.service"
 USER_UNIT_DIR = Path.home() / ".config" / "systemd" / "user"
@@ -78,6 +79,11 @@ def src_dir(run_id: str) -> Path:
 def mutants_src(run_id: str) -> Path:
     """Returns the path of the detached scratch worktree of the run's mutant hunt."""
     return run_dir(run_id) / "mutants" / "src"
+
+
+def nightly_dir(repo: str) -> Path:
+    """Returns the folder of a repository's nightly task lists and their index."""
+    return STATE_ROOT / "nightly" / Path(repo).name
 
 
 def report_md(run_id: str) -> Path:

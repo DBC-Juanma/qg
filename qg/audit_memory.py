@@ -22,7 +22,7 @@ FILE = ".qg/audit-memory.json"
 VERSION = 1
 KINDS = ("planted", "lookalike", "control")
 QG_ROOT = str(Path(__file__).resolve().parents[1])
-LEAK_PATHS = (":(glob)qg/audit_*_prompt.md", ":(glob)qg/profiles/*.json", ":(glob)skills/**")
+LEAK_PATHS = (":(glob)qg/audit_*_prompt.md", ":(glob)qg/profiles/*.json", ":(glob)workflow/skills/qg/**")
 NOISE_RUNS = 3
 DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 

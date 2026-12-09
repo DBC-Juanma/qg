@@ -192,7 +192,9 @@ class Battery:
     """The LLM battery stage: the agent's path globs that make it run, the command of the whole
     battery, the command that reruns the scenarios `{scenarios}` names, the result file the
     commands write (relative to the checkout), how many times a scenario that did not pass is
-    rerun and the optional gate command that judges the labels file `{labels}` in their place."""
+    rerun, the optional gate command that judges the labels file `{labels}` in their place, and
+    the optional `scenarios` map (path glob -> the scenario ids `rerun` takes) a release runs
+    instead of the whole battery."""
 
     paths: tuple[str, ...]
     run: str
@@ -200,6 +202,7 @@ class Battery:
     result: str
     reruns: int = DEFAULT_BATTERY_RERUNS
     gate: str = ""
+    scenarios: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -238,6 +241,7 @@ class Qa:
     max_cost_usd: float
     ready_marker: str | None = None
     surfaces: tuple[QaSurface, ...] = ()
+    routes: str | None = None
 
 
 @dataclass(frozen=True)
@@ -390,6 +394,7 @@ class Config:
     batch_only: bool = False
     release_branches: tuple[str, ...] = ()
     phase_branches: tuple[str, ...] = ()
+    deploy_command: str = ""
     battery: Battery | None = None
 
     def configured(self, stage: str) -> bool:
@@ -468,8 +473,24 @@ class Config:
             verify += self.mutants.time_limit_minutes
         return minutes + extra + verify + DEADLINE_MARGIN_MINUTES
 
-    def extra_minutes(self, mode: str, stress: int) -> int:
-        """Returns the time a run adds to its deadline: extra stress passes, or a release's hunt."""
+    def pass_minutes(self, qa_scale: float) -> int:
+        """Returns one phase's QA pass on a release's stack already up: its agent at the plan's
+        scale, the P0 verifier and, when verify.json configures `probe`, the probe pass."""
+        assert self.qa is not None
+        probe = self.probe.time_limit_minutes if self.probe is not None else 0
+        return self.qa_scaled(qa_scale).time_limit_minutes + VERIFY_MINUTES + probe
+
+    def passes_minutes(self, qa_scales: list[float]) -> int:
+        """Returns the QA lane of a release walking phases of `qa_scales`: the lane's setup, one
+        stack boot, then one pass per phase (see `pass_minutes`)."""
+        passes = sum(self.pass_minutes(scale) for scale in qa_scales)
+        return self.timeouts["setup"] + QA_BOOT_MINUTES_CAP + passes
+
+    def extra_minutes(self, mode: str, stress: int, repeat: int = 1) -> int:
+        """Returns the time a run adds to its deadline: extra stress passes, the extra passes of
+        an on-demand battery run, or a release's hunt."""
+        if repeat > 1:
+            return (repeat - 1) * self.timeouts["battery"]
         if stress > 1:
             return (stress - 1) * self.timeouts["playwright"]
         return HUNT_RERUNS * HUNT_RERUN_MINUTES if mode == "release" else 0
@@ -560,6 +581,7 @@ def _qa(reader: Reader, raw: Any) -> Qa:
             "max_cost_usd",
             "ready_marker",
             "surfaces",
+            "routes",
         ),
     )
     accounts = section.get("accounts", [])
@@ -588,6 +610,7 @@ def _qa(reader: Reader, raw: Any) -> Qa:
     if isinstance(cap, bool) or not isinstance(cap, int | float) or cap <= 0:
         reader.fail("stages.qa.max_cost_usd", "expected a number of dollars > 0")
     marker = section.get("ready_marker")
+    routes = section.get("routes")
     raw_surfaces = section.get("surfaces", [])
     if not isinstance(raw_surfaces, list):
         reader.fail("stages.qa.surfaces", "expected a list of {name, url, notes}")
@@ -620,6 +643,7 @@ def _qa(reader: Reader, raw: Any) -> Qa:
         max_cost_usd=float(cap),
         ready_marker=None if marker is None else reader.text(marker, "stages.qa.ready_marker"),
         surfaces=tuple(surfaces),
+        routes=None if routes is None else reader.text(routes, "stages.qa.routes"),
     )
 
 
@@ -676,7 +700,10 @@ def _battery(reader: Reader, raw: Any, qa: Qa | None) -> Battery:
     """Validates stages.battery; it boots the stack with stages.qa's boot, so it needs that."""
     where = "stages.battery"
     section = reader.mapping(
-        raw, where, required=("paths", "run", "rerun", "result"), optional=("reruns", "gate")
+        raw,
+        where,
+        required=("paths", "run", "rerun", "result"),
+        optional=("reruns", "gate", "scenarios"),
     )
     if qa is None:
         reader.fail(where, "needs stages.qa: the battery runs on the stack its boot starts")
@@ -701,7 +728,22 @@ def _battery(reader: Reader, raw: Any, qa: Qa | None) -> Battery:
         result=result,
         reruns=reader.integer(section.get("reruns", DEFAULT_BATTERY_RERUNS), f"{where}.reruns", 1),
         gate=gate,
+        scenarios=_battery_scenarios(reader, section.get("scenarios", {})),
     )
+
+
+def _battery_scenarios(reader: Reader, raw: Any) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """Validates stages.battery.scenarios: a mapping of path glob to a non-empty list of ids."""
+    where = "stages.battery.scenarios"
+    if not isinstance(raw, dict):
+        reader.fail(where, "expected a mapping of path glob to a list of scenario ids")
+    found = []
+    for glob, ids in raw.items():
+        texts = reader.texts(ids, f"{where}.{glob}")
+        if not texts:
+            reader.fail(f"{where}.{glob}", "expected at least one scenario id")
+        found.append((reader.text(glob, where), texts))
+    return tuple(found)
 
 
 def _affected(reader: Reader, raw: Any) -> Affected:
@@ -833,7 +875,7 @@ def _lite(reader: Reader, raw: Any, affected: Affected) -> Lite:
     )
 
 
-VERIFY_KEYS = ("batch_only", "release_branches", "phase_branches")
+VERIFY_KEYS = ("batch_only", "release_branches", "phase_branches", "deploy_command")
 
 
 def _batch_only(reader: Reader, raw: Any) -> bool:
@@ -848,6 +890,17 @@ def _release_branches(reader: Reader, raw: Any) -> tuple[str, ...]:
     repository also verifies; returns them, empty when absent."""
     section = reader.mapping(raw, "verify", optional=VERIFY_KEYS)
     return reader.texts(section.get("release_branches", []), "verify.release_branches")
+
+
+def _deploy_command(reader: Reader, raw: Any) -> str:
+    """Validates `verify.deploy_command`: the script that deploys the project, which only the
+    release manager runs when `release_branches` is set; returns it, empty when absent."""
+    section = reader.mapping(raw, "verify", optional=VERIFY_KEYS)
+    return (
+        reader.text(section["deploy_command"], "verify.deploy_command")
+        if "deploy_command" in section
+        else ""
+    )
 
 
 def _phase_branches(reader: Reader, raw: Any) -> tuple[str, ...]:
@@ -1288,6 +1341,7 @@ def parse(raw: Any, source: str) -> Config:
         batch_only=_batch_only(reader, top.get("verify", {})),
         release_branches=_release_branches(reader, top.get("verify", {})),
         phase_branches=_phase_branches(reader, top.get("verify", {})),
+        deploy_command=_deploy_command(reader, top.get("verify", {})),
         battery=battery,
     )
     for env, policy in deploy.items():

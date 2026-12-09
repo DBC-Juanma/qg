@@ -1,11 +1,29 @@
 ---
 name: feature
-description: Load before building a feature or an artifact with several parts, in any project — planning it, splitting it into briefs, dispatching Orca workers or subagents, reviewing and merging their work, or checking it visually. Operator-approved way of working (2026-12-03) - fast and parallel, Opus everywhere, no tokens burnt for nothing.
+description: Load before building a feature or an artifact with several parts, in any project — planning it, splitting it into briefs, dispatching Orca workers or subagents, reviewing and merging their work, or checking it visually. The way of working - fast and parallel, Opus everywhere, no tokens burnt for nothing.
 ---
 
 # Building a feature without burning tokens
 
 Speed first: launch every worker the plan allows at once. The rules below remove waste, not parallelism.
+
+## Step 0: score the ask, grill it when it is complex
+
+Before the code map and the briefs, score the request: one point per signal that holds.
+
+1. It leaves two or more behaviour or design choices open, things the operator did not say and you would be guessing.
+2. It crosses two or more layers: agent or prompts, backend, frontend, channels, billing, data model.
+3. It adds a table, a migration, a new add-on or an external integration.
+4. It changes what a customer receives, money, identity, or an area a signed decision or PRD governs.
+5. It needs three or more briefs.
+
+- **0–1 points**: plan and dispatch.
+- **2 or more points**: run `/grill-with-ui <feature>` with the operator first. Briefs are written from the grill's
+  design doc, never from the one-line ask.
+
+Write the score and the signals that held at the top of the plan. At closing, set them next to what the feature
+actually cost: fix rounds, briefs, and `claude-burn`. A feature that scored under 2 and still needed a fix round or a
+re-brief marks a signal the rubric missed; add it here.
 
 ## Roles
 
@@ -60,7 +78,7 @@ not one by one.
 - Before a fix round, re-run every failing scenario 3 times; only consistent failures go to a fix brief. Infra
   errors (rate limit, dead stack) and grader mistakes are reported apart and never open a fix round.
 - One fix round per batch: the worker gets every consistent failure of a battery run at once, never one scenario per
-  round (2026-12-04: 11 one-scenario rounds were ~47% of a feature's spend).
+  round.
 - A rate limit never fails a run: the code retries with backoff until it gets through.
 - One owner per NOT READY run: the session that launched the run writes the one fix brief. Other sessions do not open
   rounds on a run they did not launch.

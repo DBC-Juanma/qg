@@ -1,16 +1,16 @@
 {
-  "name": "dbc",
+  "name": "qg",
   "owner": {
-    "name": "DeepBlueCoding"
+    "name": "qg"
   },
   "plugins": [
     {
-      "name": "dbc-workflow",
+      "name": "qg",
       "source": "./workflow",
-      "description": "Context guards, the feature procedure and token audits for Claude Code sessions"
+      "description": "qg for coding agents: the qg, feature and release skills, the guard that keeps payloads out of the main thread and reserves release work to the release manager, and token audits"
     },
     {
-      "name": "dbc-lsp",
+      "name": "qg-lsp",
       "source": "./workflow/lsp",
       "description": "Symbol navigation for Python (ty) and TypeScript (native TypeScript 7 server), enabled per repo by a worker profile"
     }

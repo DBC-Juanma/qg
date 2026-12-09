@@ -62,14 +62,15 @@ class TwinRun:
         return (self.origin, f"*.localhost:{urlsplit(self.origin).port}")
 
 
-def run_file(tmpdir: str | None, backend_port: str) -> Path:
-    """Returns the run file the stack's twins write: <tmp>/yedran-twins/<backend port>.json."""
-    return Path(tmpdir or tempfile.gettempdir()) / "yedran-twins" / f"{backend_port}.json"
+def run_file(tmpdir: str | None, repo: str, backend_port: str) -> Path:
+    """Returns the run file the stack's twins write: <tmp>/<repo name>-twins/<backend port>.json."""
+    directory = Path(tmpdir or tempfile.gettempdir()) / f"{Path(repo).name}-twins"
+    return directory / f"{backend_port}.json"
 
 
-def discover(tmpdir: str | None, backend_port: str) -> TwinRun | None:
+def discover(tmpdir: str | None, repo: str, backend_port: str) -> TwinRun | None:
     """Returns the stack's twins, or None when there is no run file or its origin is not loopback."""  # noqa: E501
-    file = run_file(tmpdir, backend_port)
+    file = run_file(tmpdir, repo, backend_port)
     if not file.is_file():
         return None
     try:
@@ -232,9 +233,13 @@ CHARTER_SECTION = """
 ## Twin world
 
 The providers of this stack are local twins (Telegram, Shopify, Stripe with Connect, a mail
-server). Their hosted pages are reachable in the browser at {origin} (the only extra origin). You
-have one more tool, `{tool}`: it runs the twins' director for this run, with `args` as the
-director's arguments (the port and token are added). Examples: `["outbox"]`,
+server). Their hosted pages, shops and sites are reachable in the browser at:
+
+{origins}
+
+These origins are allowed besides the app's. You have one more tool, `{tool}`: it runs the
+twins' director for this run, with `args` as the director's arguments (the port and token are
+added). Examples: `["outbox"]`,
 `["wait", "telegram", "--to", "Ana", "--timeout", "90"]`,
 `["say", "telegram", "--as", "Ana", "I want two Starter packs"]`, `["pay", "shopify", "last"]`,
 `["stripe", "complete-onboarding", "acct_qa_test"]`, `["pay", "stripe", "last"]`,
@@ -250,4 +255,5 @@ project notes below. A flow that needs a provider's other side is never `blocked
 
 def charter_section(twin: TwinRun) -> str:
     """Returns the charter text that tells the agent about the twins and the director tool."""
-    return CHARTER_SECTION.format(origin=twin.origin, tool=ALLOWED_TOOL)
+    origins = f"{twin.origin} and every *.localhost host on port {urlsplit(twin.origin).port}"
+    return CHARTER_SECTION.format(origins=origins, tool=ALLOWED_TOOL)

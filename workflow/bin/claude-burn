@@ -4,14 +4,14 @@
 Usage: claude-burn [--hours 5] [--top 15] [--report] [--lines REPO] [--project SUBSTR]
   --project S   only sessions whose project directory contains S, in the table and the header
   --report      also writes the table to ~/.local/state/claude-burn/<date>.md
-  --lines REPO  adds tok/línea: context of a worktree session of REPO (and its subagents) per line changed by the
+  --lines REPO  adds tok/line: context of a worktree session of REPO (and its subagents) per line changed by the
                 first-parent merge on REPO's current branch that brought in the piece's branch (else the merge naming the piece as a whole
                 token in its subject); blank when not merged, ~ when the session began before the window; a footnote gives the piece total
 
 Weight is a relative cost proxy, not the official quota formula: output x5, cache writes x1.25, input x1, cache reads x0.1.
 Burn is the sum over requests of their context (input + cache read + cache write; an advisor call counts only its last
 main-model pass). base is the context of the first request of the main transcript, whatever the window, base% the share of all context that is that preamble re-read (each request counts at most its own context),
-llamadas/pet the tool calls per request, lecturas solas the share of requests whose only call is a read.
+calls/req the tool calls per request, lone reads the share of requests whose only call is a read.
 Flags: CTX>200k (median main-thread context over 200k), 1×1 (under 1.2 calls/request and over 50% lone reads, 30+ requests),
 BASE (base% over 40%, 30+ requests), IMG (an image read whole), DUMP (a single tool result over 40k characters).
 """
@@ -37,7 +37,8 @@ READ_TOOLS = {"Read", "Grep", "Glob"}
 READ_COMMANDS = {"grep", "rg", "cat", "head", "tail", "ls", "find", "wc"}
 GIT_READS = {"show", "log", "diff"}
 FILTERS = {"head", "tail", "cut", "sort", "uniq", "wc", "tr", "awk", "grep", "rg", "column"}
-WORKTREE_PREFIX = "-home-juanma-orca-workspaces-"
+HOME_PREFIX = re.sub(r"[^A-Za-z0-9]", "-", str(Path.home())) + "-"
+WORKTREE_PREFIX = HOME_PREFIX + "orca-workspaces-"
 
 
 @dataclass
@@ -326,7 +327,7 @@ def piece_totals(shown: list[Session], sessions: dict[str, Session], repo: Path,
         sha = merges.merge_of(piece) if piece else ""
         if sha:
             total = sum(s.total_context for s in sessions.values() if piece_of(s.project, repo) == piece)
-            lines.append(f"{piece}: {total / 1e6:.1f}M de contexto en {merges.changed(sha)} líneas = {total // merges.changed(sha):,} tok/línea")
+            lines.append(f"{piece}: {total / 1e6:.1f}M context over {merges.changed(sha)} lines = {total // merges.changed(sha):,} tok/line")
     return lines
 
 
@@ -338,20 +339,20 @@ def table(sessions: dict[str, Session], hours: float, top: int, repo: Path | Non
     requests = sum(s.requests for s in ranked)
     total_context = sum(s.total_context for s in ranked)
     merges = Merges(repo, since) if repo else None
-    header = ["peso", "sesión", "proyecto", "peticiones", "base", "base%", "mediana", "pico", "llamadas/pet", "lecturas solas"]
+    header = ["weight", "session", "project", "requests", "base", "base%", "median", "peak", "calls/req", "lone reads"]
     lines = [
-        f"claude-burn — últimas {hours:g} h: {requests} peticiones, {total_context / 1e6:.0f}M de contexto releído, "
-        f"{sum(s.output for s in ranked) / 1e3:.0f}k tokens escritos, "
+        f"claude-burn — last {hours:g} h: {requests} requests, {total_context / 1e6:.0f}M context re-read, "
+        f"{sum(s.output for s in ranked) / 1e3:.0f}k tokens written, "
         f"base% {100 * sum(s.base_context for s in ranked) / (total_context or 1):.0f}%, "
-        f"llamadas/pet {sum(s.calls for s in ranked) / (requests or 1):.2f}",
+        f"calls/req {sum(s.calls for s in ranked) / (requests or 1):.2f}",
         "",
-        "| " + " | ".join(header + (["tok/línea"] if repo else []) + ["avisos"]) + " |",
+        "| " + " | ".join(header + (["tok/line"] if repo else []) + ["flags"]) + " |",
         "|---:|---|---|" + "---:|" * (len(header) - 3) + ("---:|" if repo else "") + "---|",
     ]
     for s in ranked[:top]:
         ctx = s.main_contexts or [0]
         cells = [
-            f"{100 * s.weight / total:.0f}%", (s.title or s.session_id[:8])[:40], s.project.removeprefix("-home-juanma-")[:28],
+            f"{100 * s.weight / total:.0f}%", (s.title or s.session_id[:8])[:40], s.project.removeprefix(HOME_PREFIX)[:28],
             str(s.requests), f"{s.base // 1000}k", f"{100 * s.base_share:.0f}%", f"{int(statistics.median(ctx)) // 1000}k",
             f"{max(ctx) // 1000}k", f"{s.calls_per_request:.2f}", f"{100 * s.lone_share:.0f}%",
         ]

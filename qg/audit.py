@@ -18,7 +18,7 @@ from collections import deque
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +43,10 @@ AUDIT_WORKERS = 4
 READ_ATTEMPTS = 3
 RETRY_FILES = 3
 SECURITY_UNREAD_NIGHTS = 2
+ROTATOR_GRACE_SECONDS = 900
+RESET_MARGIN_SECONDS = 120
+BACKOFF_SECONDS = 300
+BACKOFF_MAX_SECONDS = 1800
 NUMBERED = re.compile(r"^\s*(\d+)\t(.*)$", re.MULTILINE)
 READ_LINE_CHARS = 2000
 FOLD_CHARS = 1000
@@ -659,7 +663,7 @@ def _remaining(deadline: float) -> float:
     return left
 
 
-def _trusted(agent: agents.AgentResult) -> None:
+def _trusted(agent: "agents.AgentResult") -> None:
     """Fails the audit when an agent's run cannot be trusted."""
     if agent.problems:
         raise AuditFailure("; ".join(agent.problems))
@@ -790,7 +794,7 @@ def _agent(
     readable: tuple[Path, ...],
     deadline: float,
     model: str = "opus",
-) -> agents.AgentResult:
+) -> "agents.AgentResult":
     """Runs one uncapped, read-only audit agent on `model` for at most AGENT_MINUTES or what the
     audit has left, with the login renewed to cover it, one renewal at a time, in the HOME of
     the worker running it; fails the audit when its run cannot be trusted."""
@@ -1015,8 +1019,9 @@ def _audit_lens(
     unit not ended as deferred, and treats any other failure of one unit, such as an untrusted
     agent run, as that unit's alone. A Claude account that cannot run the agent
     (AccountFailure) waits for the rotator to swap in another login than the one the unit
-    started with, then the same unit runs again; when none comes before the deadline, the lens
-    stops the same way and the failure is kept in `said["account"]`."""
+    started with, or for the limit's reset (see `account_pause`), then the same unit runs again;
+    when neither comes before the deadline, the lens stops the same way and the failure is kept
+    in `said["account"]`."""
     said: dict[str, Any] = {
         "queued": [],
         "known": 0,
@@ -1076,7 +1081,9 @@ def _audit_lens(
                     ended.append(0.0)
                 return
             except proc.AccountFailure as exc:
-                if jail.wait_for_new_login(token, deadline - time.monotonic()):
+                left = deadline - time.monotonic()
+                pause, again = account_pause(str(exc), limited, left, datetime.now(UTC))
+                if jail.wait_for_new_login(token, pause) or again:
                     limited += 1
                     _set_aside(adir, lens, index, limited)
                     continue
@@ -1108,6 +1115,22 @@ def _audit_lens(
     if account:
         said["account"] = account
     return said, sum(ended), unfinished
+
+
+def account_pause(said: str, attempt: int, left: float, now: datetime) -> tuple[float, bool]:
+    """Returns how long a unit an account limit `said` stopped waits for the rotator, and whether
+    it runs again once that wait ends with no new login: until the reset `said` names, when it
+    comes within the audit's `left` seconds; ROTATOR_GRACE_SECONDS and no retry when it comes
+    later; with no reset named, a backoff doubling from BACKOFF_SECONDS per `attempt`, retried
+    while it fits."""
+    reset = jail.reset_at(said, now)
+    if reset is not None:
+        until = (reset - now).total_seconds() + RESET_MARGIN_SECONDS
+        if until < left:
+            return until, True
+        return min(ROTATOR_GRACE_SECONDS, left), False
+    backoff = min(BACKOFF_SECONDS * 2**attempt, BACKOFF_MAX_SECONDS)
+    return min(backoff, left), backoff < left
 
 
 def _stopped(count: int, account: str) -> dict[str, Any]:
@@ -1321,8 +1344,8 @@ def run(
     ledger for the next night, is listed in audit.json's `unread` with every earlier one not
     read yet, and does not fail the audit, unless it is a security part first left unread
     SECURITY_UNREAD_NIGHTS nights or more before. When no account was left before the time
-    limit, the lenses after it defer all of theirs, and the audit fails so the run goes on to its
-    other stages."""
+    limit, the lenses after it defer all of theirs and, when nothing else failed, the audit
+    raises AccountFailure: deferred to the next night, never failed."""
     assert cfg.audit is not None
     deadline = time.monotonic() + cfg.audit.time_limit_minutes * 60
     adir = paths.audit_dir(box.run_id)
@@ -1399,13 +1422,14 @@ def run(
     report["gone"] = gone
     report["cost_usd"] = round(spent, 2)
     atomic_write(adir / "audit.json", json.dumps(report, indent=2, ensure_ascii=False) + "\n")
-    if account:
-        failures.append(
-            f"no Claude account could run the audit before its time limit ({account}); "
-            f"{report['deferred']} part(s) deferred to the next night"
-        )
+    limited = (
+        f"no Claude account could run the audit before its time limit ({account}); "
+        f"{report['deferred']} part(s) deferred to the next night"
+    )
     if failures:
-        raise AuditFailure("; ".join(failures))
+        raise AuditFailure("; ".join([*failures, *([limited] if account else [])]))
+    if account:
+        raise proc.AccountFailure(limited)
     scope = f"{commits} commit(s) in {len(found_units)} part(s), {len(no_code)} without code"
     if skipped:
         scope += f", {len(skipped)} file(s) left out by {IGNORE_FILE}"

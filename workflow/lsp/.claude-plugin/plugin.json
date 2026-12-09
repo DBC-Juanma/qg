@@ -1,5 +1,5 @@
 {
-  "name": "dbc-lsp",
+  "name": "qg-lsp",
   "version": "0.1.2",
   "description": "Symbol navigation (definition, references, callers) for Python through ty and for TypeScript through the native TypeScript 7 server. Both answer the first query right; pyright does not until it has indexed. ty's diagnostics are off: the project's own checker judges the code.",
   "lspServers": {

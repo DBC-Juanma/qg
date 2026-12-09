@@ -2,6 +2,7 @@
 
 import os
 import re
+import shutil
 import signal
 import subprocess
 from dataclasses import dataclass
@@ -224,5 +225,7 @@ def scoped(run_id: str, name: str, cpu_quota: str, memory_max: str, serial: int)
 
 def service_state() -> str:
     """Returns systemd's state of the runner service: active, inactive, failed or unknown."""
+    if shutil.which("systemctl") is None:
+        return "unknown: no systemctl on PATH"
     result = run(["systemctl", "--user", "is-active", "qg-runner.service"])
     return result.stdout.strip() or "unknown"

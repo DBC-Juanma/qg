@@ -19,9 +19,10 @@ from qg import (
     audit_memory,
     backlog,
     config,
-    cycle_page,
     cycles,
+    deliver,
     deployed,
+    doctor,
     escapes,
     estimate,
     executor,
@@ -38,14 +39,14 @@ from qg import (
     prune,
     qa,
     queue,
+    rc,
     release,
     report,
     rules,
     runner,
     sandbox,
     settings,
-    shadow_report,
-    shim,
+    setup,
     simplify,
     spec,
     stages,
@@ -59,7 +60,6 @@ from qg.reuse import phase_qa
 from qg.util import ago, atomic_write, die, elapsed, fill, human, now_iso
 
 POLL_SECONDS = 5
-MIN_FREE_PORTS = 30
 EXAMPLE_PORT = 21001
 CANCEL_WAIT_SECONDS = 120
 
@@ -213,14 +213,17 @@ def _print_stage_plan(
         return
     print(f"\n{name} (timeout {cfg.timeouts[name]} min)")
     if name == "battery" and cfg.battery is not None:
-        touched = stages.battery_paths(cfg.battery, changed)
-        print(f"  agent paths changed ({len(touched)}): {' '.join(touched) or 'none, skipped'}")
+        if nightly:
+            print(f"  nightly: the whole battery, {cfg.battery.reruns} reruns of what fails")
+        else:
+            touched = stages.battery_paths(cfg.battery, changed)
+            print(f"  agent paths changed ({len(touched)}): {' '.join(touched) or 'none, skipped'}")
         print(f"  1. {fill(cfg.battery.run, box.values)}")
         return
     specs = ""
     if name == "playwright":
         selection = stages.select_specs(
-            cfg, repo, sha, lambda spec: git.exists_in_tree(repo, sha, spec)
+            cfg, repo, sha, changed, lambda spec: git.exists_in_tree(repo, sha, spec)
         )
         specs = " ".join(selection.specs)
         print(f"  specs ({len(selection.specs)}): {specs or 'none'}")
@@ -278,6 +281,8 @@ def _print_plan(
     print(f"cycle     {cycle} ({f'existing, {len(known.runs)} run(s) so far' if known else 'new'})")
     for line in estimate.describe(found, stage_set):
         print(line)
+    if nightly and "simplify" in stage_set:
+        print("simplify  first; the suite runs on whatever it ends as, never skipped by it")
     print("graph     setup, then at the same time:")
     for lane, names in cfg.lane_stages(stage_set).items():
         print(f"            {lane}: {' -> '.join(names)}")
@@ -376,21 +381,26 @@ def _submit(
     stress: int = 1,
     worktree: str = "",
     allow_manual: bool = False,
+    scenarios: list[str] | None = None,
+    repeat: int = 1,
 ) -> int:
     """Resolves a verification, then prints its plan, reports it already holds, or queues it.
 
     `nightly` queues the whole suite of the commit (every test, no QA, no base): it never counts
     for a deploy, never supersedes a verification and is cancelled when one waits. A release
     run (`run_mode` release) has the shared stages and lists its `phases`; a phase run
-    (`run_mode` phase, `only_stages` ["qa"]) is the QA of one phase of release `release`. The
-    id of the queued run is appended to `out`.
+    (`run_mode` phase, `only_stages` ["qa"]) is the QA of one phase of release `release`. An
+    on-demand battery run (`run_mode` battery) runs only the battery stage on `scenarios`,
+    `repeat` times, with no base and no plan, and never counts for a deploy. The id of the
+    queued run is appended to `out`.
     """
     feature = " ".join(feature.split())
     if not feature:
         die("--feature must name the feature being verified")
     tree = git.tree_of(repo, sha)
     cycle_id, prd, phase = _resolve_cycle(repo, branch, feature, prd, phase, given_cycle)
-    if not nightly:
+    on_demand = nightly or run_mode == "battery"
+    if not on_demand:
         _guard_closed(cycle_id, feature, reopen, dry_run)
     loaded = config.load(repo, sha)
     raw, cfg = loaded.raw, loaded.config
@@ -398,7 +408,9 @@ def _submit(
     stage_set = list(cfg.stage_set(env, qa and not nightly, simplify_stage))
     if only_stages is not None:
         stage_set = [name for name in stage_set if name in only_stages]
-    if nightly:
+    if run_mode == "battery":
+        stage_set = ["battery"]
+    if on_demand:
         stage_set = [name for name in stage_set if name != "qa"]
         base, plan_path = base_arg or "", ""
         base_source = f"the nightly simplify since {base[:12]}" if base else ""
@@ -415,7 +427,7 @@ def _submit(
     plan_text = plan_override
     if plan_text is None:
         plan_text = plan.generate(cfg, repo, base, sha, explicit, base_source) if base else explicit
-    covering = None if force or nightly else report.covering_run(repo, tree, stage_set, policy)
+    covering = None if force or on_demand else report.covering_run(repo, tree, stage_set, policy)
     changed = git.change_paths(repo, base, sha)
     found = estimate.estimate(cfg, stage_set, _qa_scale(cfg, plan_text), queue.list_runs())
     if dry_run:
@@ -448,7 +460,9 @@ def _submit(
         print(f"report: {paths.report_md(covering.id)}")
         return 0
     if "playwright" in stage_set:
-        stages.select_specs(cfg, repo, sha, lambda spec: git.exists_in_tree(repo, sha, spec))
+        stages.select_specs(
+            cfg, repo, sha, changed, lambda spec: git.exists_in_tree(repo, sha, spec)
+        )
     run_id = paths.new_run_id(release)
     request = Request(
         id=run_id,
@@ -479,6 +493,8 @@ def _submit(
         phases=list(phases or []),
         stress=stress,
         worktree=worktree,
+        scenarios=list(scenarios or []),
+        repeat=repeat,
     )
     with queue.locked():
         state, superseded = queue.enqueue(
@@ -494,6 +510,8 @@ def _submit(
             return 0
     if out is not None:
         out.append(run_id)
+    if run_mode != "phase" and (asker := deliver.requester_from_env(dict(os.environ))):
+        deliver.remember(run_id, [asker])
     ahead, running = queue.position(state)
     hold = queue.hold_left(state, datetime.now(UTC))
     print(f"queued run {state.id}")
@@ -608,8 +626,8 @@ def _phase_titles(repo: str, phases: list[tuple[str, str]]) -> dict[tuple[str, s
 
 
 def cmd_release(args: argparse.Namespace, out: list[str] | None = None) -> int:
-    """Queues a release: one run for the shared stages and one QA run per phase; the release
-    run's id is appended to `out` when given."""
+    """Queues a release: one run for the shared stages and one QA run per phase, which the release
+    run walks on its own QA stack; the release run's id is appended to `out` when given."""
     if not args.phases or not args.plan_dir:
         die("--release needs --phases F01:P1,F02:P1,... and --plan-dir <directory of plans>")
     try:
@@ -620,40 +638,76 @@ def cmd_release(args: argparse.Namespace, out: list[str] | None = None) -> int:
         die("--phases names a phase twice")
     plans = _phase_plans(args.plan_dir, phases)
     _guard_qa(args.repo, args.ref, "qg verify --release")
-    sha = git.resolve_commit(args.repo, args.ref)
-    branch = git.branch_of(args.repo, args.ref)
-    repo = git.canonical_repo(args.repo)
+    return _queue_release_runs(
+        repo=git.canonical_repo(args.repo),
+        sha=git.resolve_commit(args.repo, args.ref),
+        branch=git.branch_of(args.repo, args.ref),
+        env=args.env,
+        plans=plans,
+        feature=args.feature,
+        base=args.base,
+        reuse=not args.force,
+        stress=args.stress,
+        dry_run=args.dry_run,
+        allow_manual=args.allow_manual,
+        out=out,
+    )
+
+
+def _queue_release_runs(
+    *,
+    repo: str,
+    sha: str,
+    branch: str,
+    env: str,
+    plans: dict[tuple[str, str], str],
+    feature: str,
+    base: str | None,
+    reuse: bool,
+    stress: int,
+    dry_run: bool,
+    allow_manual: bool,
+    retest_of: str | None = None,
+    shared_reuse: bool | None = None,
+    cycle: str | None = None,
+    out: list[str] | None = None,
+) -> int:
+    """Queues the release run of `sha` (shared stages) and one QA run per phase of `plans`, the
+    phase -> plan path map; a phase that cannot be queued cancels them all. `shared_reuse`
+    (default `reuse`) decides reuse of the shared stages; a phase run reuses with `reuse`. A
+    retest or resume gives the `cycle` of the release it repeats."""
+    phases = list(plans)
     for path in plans.values():
-        _refuse_unwalkable(_plan_text(repo, sha, path), f"plan {path}", args.allow_manual)
+        _refuse_unwalkable(_plan_text(repo, sha, path), f"plan {path}", allow_manual)
     titles = _phase_titles(repo, phases)
     names = [f"{prd}:{phase}" for prd, phase in phases]
     common = dict(
         repo=repo,
         sha=sha,
         branch=branch,
-        env=args.env,
+        env=env,
         force=True,
-        dry_run=args.dry_run,
-        retest_of=None,
-        base_arg=args.base,
-        allow_manual=args.allow_manual,
+        dry_run=dry_run,
+        base_arg=base,
+        allow_manual=allow_manual,
     )
     queued: list[str] = []
-    feature = args.feature or f"Release {sha[:12]}: {', '.join(names)}"
     _submit(
         **common,
-        feature=feature,
+        retest_of=retest_of,
+        feature=feature or f"Release {sha[:12]}: {', '.join(names)}",
         plan_path="",
         qa=False,
-        reuse=not args.force and args.stress == 1,
-        stress=args.stress,
+        reuse=(reuse if shared_reuse is None else shared_reuse) and stress == 1,
+        stress=stress,
         prd=cycles.RELEASE_PRD,
         phase=sha[:12],
         run_mode="release",
         phases=names,
+        given_cycle=cycle,
         out=queued,
     )
-    if args.dry_run:
+    if dry_run:
         for prd, phase in phases:
             print(f"phase {prd}·{phase}: QA run with plan {plans[(prd, phase)]}")
         return 0
@@ -664,10 +718,11 @@ def cmd_release(args: argparse.Namespace, out: list[str] | None = None) -> int:
             before = len(kids)
             _submit(
                 **common,
+                retest_of=None,
                 feature=titles[(prd, phase)],
                 plan_path=plans[(prd, phase)],
                 qa=True,
-                reuse=not args.force,
+                reuse=reuse,
                 prd=prd,
                 phase=phase,
                 run_mode="phase",
@@ -686,6 +741,41 @@ def cmd_release(args: argparse.Namespace, out: list[str] | None = None) -> int:
     if out is not None:
         out.append(queued[0])
     return 0
+
+
+def release_origin(run: RunState) -> RunState | None:
+    """Returns the release run `run` stands for: itself when it is one, else the release a
+    retest of it once was (an older retest was queued as a plain run of the release's cycle);
+    None for a run that is no release."""
+    current = run
+    while True:
+        asked = queue.load_request(current.id)
+        if asked.mode == "release":
+            return current
+        if asked.prd != cycles.RELEASE_PRD or not current.retest_of:
+            return None
+        current = queue.load(current.retest_of)
+
+
+def release_plans(origin: RunState) -> dict[tuple[str, str], str]:
+    """Returns the plan path of every phase of release run `origin`, from its phase runs, in the
+    order the release named them; exits when a phase has no run to take its plan from."""
+    asked = queue.load_request(origin.id)
+    held = {
+        (kid.prd, kid.phase): kid.explicit_plan
+        for kid in (
+            queue.load_request(run.id)
+            for run in queue.list_runs()
+            if run.release == origin.id and run.mode == "phase"
+        )
+    }
+    plans: dict[tuple[str, str], str] = {}
+    for text in asked.phases:
+        key = release.split_phase(text)
+        if not held.get(key):
+            die(f"release {origin.id}: phase {text} has no phase run holding its plan")
+        plans[key] = held[key]
+    return plans
 
 
 def _start_pending_releases() -> None:
@@ -720,6 +810,10 @@ def _start_pending_releases() -> None:
                 pending.fail(batch, repr(exc))
                 continue
             pending.claim(batch, started[0])
+            deliver.remember(
+                started[0],
+                [r for t in batch.tickets for r in deliver.held(deliver.ticket_file(t.id))],
+            )
 
 
 QA_ONLY_AT_CLOSE = (
@@ -739,7 +833,9 @@ def _in_flight(repo: str) -> RunState | None:
         (
             run
             for run in queue.list_runs()
-            if run.repo == repo and run.mode != "nightly" and run.status not in queue.FINISHED
+            if run.repo == repo
+            and run.mode not in queue.ON_DEMAND
+            and run.status not in queue.FINISHED
         ),
         None,
     )
@@ -804,10 +900,11 @@ def _guard_batch(repo: str, ref: str, dry_run: bool, release_request: bool) -> b
     return run is not None or bool(pending.waiting(repo))
 
 
-def _queue_release(args: argparse.Namespace) -> int:
+def _queue_release(args: argparse.Namespace, out: list[str] | None = None) -> int:
     """Stores a release request of a batch-only repository as a ticket that waits for the runs in
     flight; the runner then starts one release for every waiting request (see
-    `_start_pending_releases`). Prints the ticket, what it waits behind and the pending phases."""
+    `_start_pending_releases`). Prints the ticket, what it waits behind and the pending phases;
+    the ticket id is appended to `out` when given."""
     if not args.phases or not args.plan_dir:
         die("--release needs --phases F01:P1,F02:P1,... and --plan-dir <directory of plans>")
     try:
@@ -856,6 +953,10 @@ def _queue_release(args: argparse.Namespace) -> int:
             created=now_iso(),
         )
         pending.add(ticket)
+        if out is not None:
+            out.append(ticket.id)
+        if asker := deliver.requester_from_env(dict(os.environ)):
+            deliver.remember_ticket(ticket.id, [asker])
         batch = pending.batch_of(repo, branch)
         behind = _in_flight(repo)
     print(f"queued release request {ticket.id}")
@@ -873,23 +974,24 @@ def _queue_release(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_verify(args: argparse.Namespace) -> int:
+def cmd_verify(args: argparse.Namespace, out: list[str] | None = None) -> int:
     """Queues a verification of one commit; its QA stage only with --prd and --phase (a phase
     close), never in a run between closes. A batch-only repository takes the queue lock around
-    the guard and the enqueue, so two requests never both start or both miss."""
+    the guard and the enqueue, so two requests never both start or both miss. A release appends
+    its run id, or the ticket id it waits as, to `out` when given."""
     if _batch_only(args.repo, args.ref):
         with queue.locked():
-            return _verify(args)
-    return _verify(args)
+            return _verify(args, out)
+    return _verify(args, out)
 
 
-def _verify(args: argparse.Namespace) -> int:
+def _verify(args: argparse.Namespace, out: list[str] | None = None) -> int:
     """Guards and queues one `qg verify`; see `cmd_verify`."""
     if args.release:
         _guard_qa(args.repo, args.ref, "qg verify --release")
     must_wait = _guard_batch(args.repo, args.ref, args.dry_run, args.release)
     if args.release:
-        return _queue_release(args) if must_wait else cmd_release(args)
+        return _queue_release(args, out) if must_wait else cmd_release(args, out)
     if args.prd and args.phase and not args.no_qa:
         _guard_qa(args.repo, args.ref, "qg verify --prd --phase")
     if not args.feature:
@@ -929,7 +1031,8 @@ def _verify(args: argparse.Namespace) -> int:
 def cmd_init(args: argparse.Namespace) -> int:
     """Proposes verify.json for a repository from its protected ref; writes it, the agent notes
     and the skill unless --dry-run."""
-    return init.run(args.repo, args.profile, not args.dry_run, not args.no_baseline)
+    init.run(args.repo, args.profile, not args.dry_run, not args.no_baseline)
+    return 0
 
 
 def cmd_lite(args: argparse.Namespace) -> int:
@@ -988,13 +1091,78 @@ def cmd_nightly(args: argparse.Namespace) -> int:
     )
 
 
+def cmd_battery(args: argparse.Namespace) -> int:
+    """Queues an on-demand run of only the battery scenarios `args.scenarios` on commit
+    `args.ref`, `args.repeat` times, through the runner's slots and locks; it never gates or
+    covers a deploy and never blocks a verification."""
+    ids = list(dict.fromkeys(item.strip() for item in args.scenarios.split(",") if item.strip()))
+    if not ids:
+        die("--scenarios names no scenario id")
+    repo = git.canonical_repo(args.repo)
+    sha = git.resolve_commit(repo, args.ref)
+    cfg = config.load(repo, sha).config
+    if cfg.battery is None:
+        die(f"{repo}: {config.VERIFY_PATH} configures no stages.battery")
+    env = "staging" if "staging" in cfg.deploy else "prod"
+    return _submit(
+        repo=repo,
+        sha=sha,
+        branch=git.branch_of(repo, args.ref),
+        feature=f"Battery {', '.join(ids)}",
+        plan_path="",
+        env=env,
+        qa=False,
+        force=True,
+        dry_run=args.dry_run,
+        retest_of=None,
+        reuse=False,
+        run_mode="battery",
+        scenarios=ids,
+        repeat=args.repeat,
+    )
+
+
+def _repeat(text: str) -> int:
+    """Parses --repeat: a whole number of passes from 1 to 10."""
+    if not text.isdigit() or not 1 <= int(text) <= 10:
+        raise argparse.ArgumentTypeError("expected a number of passes from 1 to 10")
+    return int(text)
+
+
+def _on_demand(asked: Request) -> dict:
+    """Returns what a retest or resume of an on-demand battery run carries over: its mode, its
+    scenarios and its passes; nothing for any other run."""
+    if asked.mode != "battery":
+        return {}
+    return {"run_mode": "battery", "scenarios": asked.scenarios, "repeat": asked.repeat}
+
+
 def cmd_retest(args: argparse.Namespace) -> int:
-    """Queues a new run of the same repo, branch and feature, flagged as a retest of `args.run`."""
+    """Queues a new run of the same repo, branch and feature, flagged as a retest of `args.run`;
+    a retest of a release queues the release again, its phases' QA runs included."""
     old = queue.load(queue.resolve(args.run))
     if old.mode == "nightly":
         die("a nightly run is queued again with `qg nightly`, not retested")
     asked = queue.load_request(old.id)
     tip = git.tip_of_branch(old.repo, old.branch) if old.branch != "detached" else None
+    origin = release_origin(old)
+    if origin is not None:
+        return _queue_release_runs(
+            repo=old.repo,
+            sha=tip or old.requested_sha or old.sha,
+            branch=old.branch,
+            env=old.env,
+            plans=release_plans(origin),
+            feature=old.feature,
+            base=asked.base or None,
+            reuse=True,
+            shared_reuse=False,
+            stress=1,
+            dry_run=False,
+            allow_manual=args.allow_manual,
+            retest_of=old.id,
+            cycle=old.cycle,
+        )
     return _submit(
         repo=old.repo,
         sha=tip or old.requested_sha or old.sha,
@@ -1010,6 +1178,7 @@ def cmd_retest(args: argparse.Namespace) -> int:
         reuse=False,
         given_cycle=old.cycle,
         allow_manual=args.allow_manual,
+        **_on_demand(asked),
     )
 
 
@@ -1017,7 +1186,8 @@ RESUMABLE = ("cancelled", "failed", "interrupted", "error")
 
 
 def cmd_resume(args: argparse.Namespace) -> int:
-    """Re-queues a cancelled or failed run of the same requested commit, reusing what passed."""
+    """Re-queues a cancelled or failed run of the same requested commit, reusing what passed; a
+    release is queued again as a release, its phases' QA runs included."""
     old = queue.load(queue.resolve(args.run))
     if old.mode == "nightly":
         die("a nightly run is queued again with `qg nightly`, not resumed")
@@ -1029,6 +1199,23 @@ def cmd_resume(args: argparse.Namespace) -> int:
     base = asked.base
     if base and not git.is_ancestor(old.repo, base, asked.sha):
         base = git.merge_base(old.repo, base, asked.sha)
+    origin = release_origin(old)
+    if origin is not None:
+        return _queue_release_runs(
+            repo=old.repo,
+            sha=asked.sha,
+            branch=old.branch,
+            env=old.env,
+            plans=release_plans(origin),
+            feature=old.feature,
+            base=base or None,
+            reuse=True,
+            stress=1,
+            dry_run=False,
+            allow_manual=args.allow_manual,
+            retest_of=old.id,
+            cycle=old.cycle,
+        )
     return _submit(
         repo=old.repo,
         sha=asked.sha,
@@ -1046,6 +1233,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
         simplify_stage="simplify" in asked.stage_set,
         given_cycle=old.cycle,
         allow_manual=args.allow_manual,
+        **_on_demand(asked),
     )
 
 
@@ -1163,25 +1351,6 @@ def cmd_wait(args: argparse.Namespace) -> int:
         time.sleep(POLL_SECONDS)
 
 
-def cmd_shadow_report(args: argparse.Namespace) -> int:
-    """Prints the shadow window per project and whether the exit criterion holds; exit 0 only
-    when every printed project meets the items the calculator can decide."""
-    criterion = shadow_report.Criterion(k=args.k, r=args.r, m=args.m)
-    grouped = shadow_report.by_project(shadow_report.load(paths.SHADOW))
-    if args.project:
-        grouped = {args.project: grouped.get(args.project, [])}
-    if not grouped:
-        print("no shadow lines")
-        return 1
-    ok = True
-    for name, rows in grouped.items():
-        found = shadow_report.window(rows)
-        items = shadow_report.evaluate(found, criterion)
-        print(shadow_report.render(name, found, items, criterion))
-        ok = shadow_report.met(items) and ok
-    return 0 if ok else 1
-
-
 def _run_row(run: RunState) -> list[str]:
     """Returns the status-table cells of one run."""
     finished = run.status in queue.FINISHED
@@ -1249,10 +1418,12 @@ def _status(args: argparse.Namespace) -> int:
                 f"  {slot:<5} {run.id}  {where}  {run.stage or 'starting'}  "
                 f"{human(elapsed(run.started, None))}"
             )
+            if run.mode == "release":
+                print(f"        {release.progress(run, runs)}")
             for reason in run.waiting.values():
                 print(f"        {reason}")
     _print_needs(runs)
-    waiting = [run for run in runs if run.status == "queued"]
+    waiting = [run for run in runs if run.status == "queued" and queue.runnable(run)]
     now = datetime.now(UTC)
     print(f"\nqueue ({len(waiting)})")
     for position, run in enumerate(waiting, start=1):
@@ -1260,6 +1431,8 @@ def _status(args: argparse.Namespace) -> int:
         print(
             f"  {position}  {run.id}  {where}  {run.sha[:8]}  {run.env}  queued {ago(run.created)}"
         )
+        if run.mode == "release":
+            print(f"     {release.progress(run, runs)}")
         if hold := queue.hold_left(run, now):
             print(f"     {queue.hold_text(hold)}")
         for reason in run.waiting.values():
@@ -1736,6 +1909,138 @@ def cmd_rules_baseline(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_rc_new(args: argparse.Namespace) -> int:
+    """Creates the next RC from the template, carrying in the previous one, and commits."""
+    touched = rc.new(args.repo)
+    sha = rc.write(args.repo, touched, f"rc {touched[0].front.rc}: new")
+    print(f"{touched[0].path}: created ({sha})")
+    return 0
+
+
+def cmd_rc_show(args: argparse.Namespace) -> int:
+    """Prints an RC: status, items, inbox and last run; its front matter as JSON with --json."""
+    if args.json:
+        print(rc.as_json(args.repo, args.rc))
+        return 0
+    for line in rc.show(args.repo, args.rc):
+        print(line)
+    return 0
+
+
+def cmd_rc_add(args: argparse.Namespace) -> int:
+    """Adds an item, or accepts an inbox entry, into the current RC or the next, and commits."""
+    if args.from_inbox is not None:
+        if args.title or args.phase or args.plan or args.no_qa is not None:
+            die("--from-inbox takes the item from the entry; give no title, phase, plan or no-qa")
+        found, item, sha = rc.accept(args.repo, args.from_inbox, args.rc, args.next)
+    else:
+        if not args.title:
+            die("give the item's TITLE, or --from-inbox N")
+        draft = rc.draft(
+            args.title, args.phase, args.plan, args.no_qa, args.branch, args.asked, args.notes
+        )
+        found, item, sha = rc.add(args.repo, draft, args.rc, args.next)
+    print(f"{found.name}: added #{item.id} {item.title} ({sha})")
+    return 0
+
+
+def cmd_rc_rm(args: argparse.Namespace) -> int:
+    """Drops an item (it stays listed) or a pending inbox entry."""
+    if (args.id is None) == (args.inbox is None):
+        die("give an item ID or --inbox N")
+    if args.inbox is not None:
+        rc.drop_entry(args.repo, args.inbox, args.reason or "dropped")
+        print(f"inbox entry {args.inbox}: dropped")
+        return 0
+    found, sha = rc.rm(args.repo, args.id, args.reason, args.rc)
+    print(f"{found.name}: dropped #{args.id} ({sha})")
+    return 0
+
+
+def cmd_rc_move(args: argparse.Namespace) -> int:
+    """Moves an item into the next RC, creating that RC when missing, and commits both."""
+    following, item, sha = rc.move(args.repo, args.id, args.reason, args.rc)
+    print(f"{following.name}: moved in as #{item.id} {item.title} ({sha})")
+    return 0
+
+
+def cmd_rc_set(args: argparse.Namespace) -> int:
+    """Sets fields of an item with the add validation, or the fix round of a blocking row, and
+    commits."""
+    has_id = len(args.words) % 2 == 1
+    if has_id == (args.blocking is not None):
+        die("give an item ID or --blocking N, then FIELD VALUE pairs")
+    if args.blocking is not None:
+        found, sha = rc.set_blocking(args.repo, args.blocking, args.words, args.rc)
+        print(f"{found.name}: updated blocking row {args.blocking} ({sha})")
+        return 0
+    if not args.words[0].isdigit():
+        die(f"item ID must be a number, not {args.words[0]!r}")
+    item_id = int(args.words[0])
+    found, sha = rc.set_fields(args.repo, item_id, args.words[1:], args.rc)
+    print(f"{found.name}: updated #{item_id} ({sha})")
+    return 0
+
+
+def cmd_rc_propose(args: argparse.Namespace) -> int:
+    """Proposes an item into the inbox for the release manager; any session may run it."""
+    entry = rc.entry(
+        args.title, args.phase, args.plan, args.no_qa, args.branch, args.asked, args.notes
+    )
+    number = rc.propose(args.repo, entry)
+    print(f"inbox entry {number}: {args.title}")
+    return 0
+
+
+def cmd_rc_review(args: argparse.Namespace) -> int:
+    """Prints every problem of an RC, checked without an LLM; exits 1 when there is any."""
+    found, listed = rc.review(args.repo, args.rc)
+    if not listed:
+        print(f"{found.name}: clean")
+        return 0
+    print(f"{found.name}: {len(listed)} problem{'' if len(listed) == 1 else 's'}")
+    for text in listed:
+        print(f"  {text}")
+    return 1
+
+
+def cmd_rc_launch(args: argparse.Namespace) -> int:
+    """Freezes an RC into rc/vNNN and queues its release (or re-verifies a fixing RC's branch),
+    records the run and commits on master."""
+
+    def queue_release(ref: str, phases: str, plan_dir: Path) -> str:
+        argv = ["verify", "--release", "--repo", args.repo, "--ref", ref, "--phases", phases]
+        argv += ["--plan-dir", str(plan_dir), "--env", args.env]
+        argv += ["--label", args.label] if args.label else []
+        out: list[str] = []
+        cmd_verify(build_parser().parse_args(argv), out)
+        [run] = out
+        return run
+
+    found, run, sha = rc.launch(args.repo, args.rc, queue_release)
+    print(f"{found.name}: launched {found.front.branch} as {run} ({sha})")
+    print(f"follow it with: qg wait {run}; then qg rc sync")
+    return 0
+
+
+def cmd_rc_sync(args: argparse.Namespace) -> int:
+    """Records the verdict of an RC's last run: blocking findings, carried ones, the status."""
+    found, verdict, sha = rc.sync(args.repo, args.rc)
+    print(f"{found.name}: {verdict}, now {found.front.status} ({sha})")
+    return 0
+
+
+def cmd_rc_close(args: argparse.Namespace) -> int:
+    """Sets an RC deployed (--deployed SHA --env E), abandoned (--abandon REASON) or closed."""
+    if args.abandon is not None and (args.deployed or args.env):
+        die("--abandon takes no --deployed or --env")
+    if bool(args.deployed) != bool(args.env):
+        die("--deployed SHA and --env E go together")
+    found, sha = rc.close(args.repo, args.rc, args.deployed, args.env, args.abandon)
+    print(f"{found.name}: {found.front.status} ({sha})")
+    return 0
+
+
 def cmd_simplify_decide(args: argparse.Namespace) -> int:
     """Records the operator's decision on a simplify queue item: the next pass fixes or skips it,
     or it was fixed by hand."""
@@ -1829,7 +2134,9 @@ def _request_cancel(current: RunState) -> None:
 
 
 def cmd_cancel(args: argparse.Namespace) -> int:
-    """Cancels a run; a release run takes the QA runs of its phases with it. A ticket still
+    """Cancels a run; a release run takes the QA runs of its phases with it: a queued one at once,
+    the one its executor walks when the release ends (`executor._close_unwalked`). A phase run of
+    a release has no executor of its own, so cancelling it cancels its release. A ticket still
     waiting is withdrawn: only its requester's phases leave the pending release."""
     if pending.is_ticket(args.run):
         ticket = pending.resolve(args.run)
@@ -1843,10 +2150,24 @@ def cmd_cancel(args: argparse.Namespace) -> int:
         print(f"withdrew ticket {ticket.id}: {', '.join(ticket.phases)}")
         return 0
     run_id = queue.resolve(args.run)
+    if owner := _walking_release(run_id):
+        print(f"run {run_id} is a phase of release run {owner}: cancelling the release")
+        run_id = owner
     for kid in release.children(run_id):
-        if kid.status in ("queued", "running"):
+        if kid.status == "queued":
             _cancel(kid.id, f"release {run_id} was cancelled")
+        elif kid.status == "running":
+            queue.update(kid.id, _request_cancel)
     return _cancel(run_id)
+
+
+def _walking_release(run_id: str) -> str:
+    """Returns the release run that walks unfinished phase run `run_id`; empty for any other."""
+    request = queue.load_request(run_id)
+    owner = request.release
+    if request.mode != "phase" or not owner or not paths.state_file(owner).exists():
+        return ""
+    return owner if queue.load(run_id).status not in queue.FINISHED else ""
 
 
 def _cancel(run_id: str, reason: str = "") -> int:
@@ -1870,76 +2191,6 @@ def _cancel(run_id: str, reason: str = "") -> int:
     return 0
 
 
-def _check_docker() -> tuple[str, str]:
-    """Checks the docker daemon answers."""
-    if not shutil.which("docker"):
-        return "fail", "docker not found on PATH"
-    result = proc.run(["docker", "info", "--format", "{{.ServerVersion}}"])
-    if result.returncode != 0:
-        return "fail", (result.stderr.strip().splitlines() or ["docker info failed"])[0]
-    return "ok", f"server {result.stdout.strip()}"
-
-
-def _check_systemd() -> tuple[str, str]:
-    """Checks user scopes with a CPU quota can be created, and that nice, ionice and choom exist."""
-    tools = ("systemd-run", "nice", "ionice", "choom")
-    missing = [tool for tool in tools if not shutil.which(tool)]
-    if missing:
-        return "fail", f"{', '.join(missing)} not found on PATH"
-    probe = ["systemd-run", "--user", "--scope", "--quiet", "-p", "CPUQuota=100%", "true"]
-    result = proc.run(probe)
-    if result.returncode != 0:
-        return "fail", (result.stderr.strip().splitlines() or ["systemd-run failed"])[0]
-    return "ok", "user scopes with CPUQuota work; nice, ionice and choom found"
-
-
-def _check_tool(name: str) -> tuple[str, str]:
-    """Checks `name --version` runs and returns its first line."""
-    if not shutil.which(name):
-        return "fail", f"{name} not found on PATH"
-    result = proc.run([name, "--version"])
-    line = (result.stdout.strip().splitlines() or [result.stderr.strip()])[0]
-    return ("ok" if result.returncode == 0 else "fail"), line
-
-
-def _check_root() -> tuple[str, str]:
-    """Checks the state root exists or can be created, and is writable."""
-    ancestor = paths.STATE_ROOT
-    while not ancestor.exists():
-        ancestor = ancestor.parent
-    if not os.access(ancestor, os.W_OK | os.X_OK):
-        return "fail", f"{ancestor} is not writable"
-    paths.ensure()
-    return "ok", f"{paths.STATE_ROOT} is writable"
-
-
-def _check_disk() -> tuple[str, str]:
-    """Checks the filesystem of the state root has room for worktrees and caches."""
-    paths.STATE_ROOT.mkdir(parents=True, exist_ok=True)
-    free = admission.free_disk()
-    reason = admission.disk_reason(free)
-    if reason:
-        return "fail", reason
-    need = admission.gib(admission.MIN_FREE_DISK_BYTES)
-    return "ok", f"{admission.gib(free)} free on {paths.STATE_ROOT} (a run starts at {need})"
-
-
-def _check_ports() -> tuple[str, str]:
-    """Checks enough ports of 21000-21999 are free."""
-    free = sum(1 for port in paths.PORT_RANGE if sandbox.port_free(port))
-    return (
-        "ok" if free >= MIN_FREE_PORTS else "fail"
-    ), f"{free} of {len(paths.PORT_RANGE)} ports free"
-
-
-def _check_images() -> tuple[str, str]:
-    """Reports the tool that turns evidence screenshots into thumbnails; optional."""
-    tool = cycle_page.image_tool()
-    if tool:
-        return "ok", f"{tool} makes the evidence thumbnails of the cycle page"
-    return "warn", "no ffmpeg, magick or convert: evidence screenshots are listed by path only"
-
-
 def cmd_prune(args: argparse.Namespace) -> int:
     """Removes what finished runs no longer need (see `qg.prune`); --dry-run only prints it."""
     free = admission.free_disk()
@@ -1950,27 +2201,9 @@ def cmd_prune(args: argparse.Namespace) -> int:
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
-    """Prints ok, warn or fail for every dependency of the runner; exits 1 when any fails."""
-    checks: list[tuple[str, Callable[[], tuple[str, str]]]] = [
-        ("docker", _check_docker),
-        ("systemd-run", _check_systemd),
-        ("uv", lambda: _check_tool("uv")),
-        ("git", lambda: _check_tool("git")),
-        ("claude", lambda: _check_tool("claude")),
-        ("curl", lambda: _check_tool("curl")),
-        ("state root", _check_root),
-        ("disk", _check_disk),
-        ("ports", _check_ports),
-        ("images", _check_images),
-    ]
-    failed = 0
-    for name, check in checks:
-        status, detail = check()
-        failed += status == "fail"
-        print(f"{status:<4}  {name:<12} {detail}")
-    activated = "yes" if paths.is_enabled() else "no (qg enable)"
-    print(f"\nactivated: {activated}   runner service: {proc.service_state()}")
-    return 1 if failed else 0
+    """Prints ok, warn or fail for every dependency of the runner and the commands that fix the
+    failures; exits 1 when any fails."""
+    return doctor.run()
 
 
 def cmd_enable(args: argparse.Namespace) -> int:
@@ -2102,6 +2335,14 @@ def cmd_topic_artifact(args: argparse.Namespace) -> int:
 
 def cmd_install_service(args: argparse.Namespace) -> int:
     """Copies the systemd user unit to ~/.config/systemd/user and reloads; enables nothing."""
+    _install_service()
+    print(f"not enabled, not started: systemctl --user enable --now {paths.SERVICE_UNIT}")
+    return 0
+
+
+def _install_service() -> None:
+    """Copies the runner's unit to ~/.config/systemd/user, reloads systemd and records the node
+    and npx of the QA browser server; exits when any of it fails."""
     source = Path(__file__).resolve().parent.parent / "systemd" / paths.SERVICE_UNIT
     if not source.exists():
         die(f"{source} not found: install qg editable from its repository")
@@ -2115,8 +2356,30 @@ def cmd_install_service(args: argparse.Namespace) -> int:
     settings.save(tools)
     print(f"installed {target_dir / paths.SERVICE_UNIT} and reloaded systemd")
     print(f"QA browser server: node {tools.node}, npx {tools.npx}")
-    print(f"not enabled, not started: systemctl --user enable --now {paths.SERVICE_UNIT}")
-    return 0
+
+
+def _ensure_service() -> None:
+    """Leaves an active runner service alone; else installs its unit, then enables and starts it."""
+    state = proc.service_state()
+    if state == "active":
+        print(f"runner    {paths.SERVICE_UNIT} is active")
+        return
+    _install_service()
+    started = proc.run(["systemctl", "--user", "enable", "--now", paths.SERVICE_UNIT])
+    if started.returncode != 0:
+        die(f"systemctl --user enable --now {paths.SERVICE_UNIT} failed: {started.stderr.strip()}")
+    print(f"runner    {paths.SERVICE_UNIT} was {state}: enabled and started")
+
+
+def cmd_setup(args: argparse.Namespace) -> int:
+    """Activates qg in a repository: doctor, runner service, init, commit, enable, first lite."""
+    steps = setup.Steps(
+        doctor=doctor.run,
+        service=_ensure_service,
+        enable=lambda: cmd_enable(args),
+        lite=lambda where: lite.run(where, "HEAD"),
+    )
+    return setup.run(args.repo, args.yes, steps)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2221,6 +2484,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     p = command(
+        "setup",
+        cmd_setup,
+        "activate qg in a repository: check the machine, start the runner, show what init "
+        "detects and ask once, write and commit init's files, enable qg, run a first lite",
+    )
+    p.add_argument("--repo", default=".", help="repository path (default: current directory)")
+    p.add_argument(
+        "--yes",
+        action="store_true",
+        help="write and commit without asking (also when stdin is not a terminal)",
+    )
+
+    p = command(
         "lite",
         cmd_lite,
         "check a commit now, in the foreground: static, rules, the affected tests that need no "
@@ -2251,6 +2527,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--since",
         help="where --simplify starts (default: the previous nightly simplify, or 7 days)",
+    )
+    p.add_argument("--dry-run", action="store_true", help="print the plan; create nothing")
+
+    p = command(
+        "battery",
+        cmd_battery,
+        "queue a run of only some battery scenarios of a commit; never gates a deploy",
+    )
+    p.add_argument("repo", help="repository path")
+    p.add_argument("ref", help="commit or ref to run the scenarios on")
+    p.add_argument(
+        "--scenarios", required=True, help="comma-separated scenario ids, as `rerun` takes them"
+    )
+    p.add_argument(
+        "--repeat", type=_repeat, default=1, help="run the scenarios N times (1-10, default 1)"
     )
     p.add_argument("--dry-run", action="store_true", help="print the plan; create nothing")
 
@@ -2497,18 +2788,74 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("prd")
     p.add_argument("phase")
 
-    p = command(
-        "shadow-report",
-        cmd_shadow_report,
-        "count the shadow window and say whether the cutover exit criterion holds",
-    )
-    p.add_argument("--project", help="project name (default: every project in shadow.jsonl)")
-    p.add_argument("--k", type=int, default=5, help="check lines the window needs (default 5)")
-    p.add_argument("--r", type=int, default=3, help="release lines the window needs (default 3)")
-    p.add_argument("--m", type=int, default=3, help="deploys to hold after the flip (default 3)")
-
     p = command("prd", cmd_prd, "print every phase of a PRD: state, last run, artifact, deploy")
     p.add_argument("prd")
+
+    p = sub.add_parser("rc", help="release candidates: releases/rc-vNNN.md and its inbox")
+    rcs = p.add_subparsers(dest="rc_command", metavar="<rc command>", required=True)
+
+    def rc_command(name: str, handler: Callable[[argparse.Namespace], int], text: str):
+        child = rcs.add_parser(name, help=text)
+        child.set_defaults(handler=handler)
+        child.add_argument(
+            "--repo", default=".", help="repository path (default: current directory)"
+        )
+        return child
+
+    def item_flags(child: argparse.ArgumentParser) -> None:
+        child.add_argument("--phase", help="PRD:PHASE of the work QA walks")
+        child.add_argument("--plan", help="repo-relative plan path, on master")
+        child.add_argument("--no-qa", dest="no_qa", help="why the work has no user flow to walk")
+        child.add_argument("--branch", help="the item's branch or merge sha")
+        child.add_argument("--asked", default="operator", help="who asked for it")
+        child.add_argument("--notes", default="", help="free notes")
+
+    rc_name = "the RC as vNNN (default: the current one)"
+    rc_command("new", cmd_rc_new, "create the next RC, carrying in the previous one's deferred")
+    p = rc_command("show", cmd_rc_show, "print an RC: items, inbox, last run")
+    p.add_argument("--rc", help=rc_name)
+    p.add_argument("--json", action="store_true", help="print the front matter as JSON")
+    p = rc_command("add", cmd_rc_add, "add an item, or accept an inbox entry")
+    p.add_argument("title", nargs="?", help="the item's title")
+    item_flags(p)
+    p.add_argument("--from-inbox", dest="from_inbox", type=int, help="accept inbox entry N")
+    p.add_argument("--next", action="store_true", help="into the next RC instead")
+    p.add_argument("--rc", help=rc_name)
+    p = rc_command("rm", cmd_rc_rm, "drop an item (it stays listed) or an inbox entry")
+    p.add_argument("id", nargs="?", type=int, help="the item's id")
+    p.add_argument("--inbox", type=int, help="drop inbox entry N instead")
+    p.add_argument("--reason", help="why")
+    p.add_argument("--rc", help=rc_name)
+    p = rc_command("move", cmd_rc_move, "move an item into the next RC")
+    p.add_argument("id", type=int, help="the item's id")
+    p.add_argument("--reason", help="why it waits (default: moved to rc-vNNN)")
+    p.add_argument("--rc", help=rc_name)
+    p = rc_command("set", cmd_rc_set, "set FIELD VALUE pairs of an item or a blocking row")
+    p.add_argument(
+        "words",
+        nargs="+",
+        metavar="[ID] FIELD VALUE",
+        help=f"item ID then {', '.join(rc.SETTABLE)}; with --blocking N: "
+        f"{', '.join(rc.BLOCKING_SETTABLE)}",
+    )
+    p.add_argument("--blocking", type=int, metavar="N", help="set blocking row N instead")
+    p.add_argument("--rc", help=rc_name)
+    p = rc_command("propose", cmd_rc_propose, "propose an item into the inbox (any session)")
+    p.add_argument("title", help="the item's title")
+    item_flags(p)
+    p = rc_command("review", cmd_rc_review, "list the RC's problems without an LLM; exit 1 on any")
+    p.add_argument("--rc", help=rc_name)
+    p = rc_command("launch", cmd_rc_launch, "freeze the RC into rc/vNNN and queue its release")
+    p.add_argument("--env", choices=config.ENVS, default="prod", help="env the release judges")
+    p.add_argument("--label", help="who asks, shown to other requesters of a batch_only repo")
+    p.add_argument("--rc", help=rc_name)
+    p = rc_command("sync", cmd_rc_sync, "record the last run's verdict and triage its findings")
+    p.add_argument("--rc", help=rc_name)
+    p = rc_command("close", cmd_rc_close, "set the RC deployed, closed or abandoned")
+    p.add_argument("--deployed", metavar="SHA", help="the deployed commit; with --env")
+    p.add_argument("--env", choices=config.ENVS, help="the env it was deployed to")
+    p.add_argument("--abandon", metavar="REASON", help="abandon the RC, with why")
+    p.add_argument("--rc", help=rc_name)
 
     return parser
 
@@ -2519,12 +2866,4 @@ def main(argv: list[str] | None = None) -> int:
     if len(arguments) == 2 and arguments[0] == "_execute":
         return executor.execute(queue.resolve(arguments[1]))
     args = build_parser().parse_args(arguments)
-    if shim.active(args.command):
-        return shim.forward(args)
-    if args.command == "check" and shim.shadow_enabled():
-        return shim.shadow_check(args, args.handler)
-    if args.command == "verify" and args.release and shim.shadow_enabled():
-        return shim.shadow_release(args, args.handler)
-    if args.command == "wait" and shim.shadow_enabled():
-        return shim.shadow_wait(args, args.handler)
     return args.handler(args)

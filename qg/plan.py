@@ -18,6 +18,14 @@ UNWALKABLE_MARKERS = re.compile(
     r"\b(?:manual|operator|operador)\b|real account|cuenta real", re.IGNORECASE
 )
 BOLD_SPAN = re.compile(r"\*\*([^*\n]+)\*\*")
+GENERATED_TITLE = "# Plan generated from "
+GIVEN_MARK = "## Plan given with --plan"
+WALK_HEADING = re.compile(r"^(#{2,3})[ \t]+.*\b(?:walk|steps)\b.*$", re.IGNORECASE | re.MULTILINE)
+FIRST_ITEM = re.compile(r"^1\.[ \t]", re.MULTILINE)
+CRITERIA_HEADING = re.compile(
+    r"^(#{2,3})[ \t]+.*\bacceptance criteria\b.*$", re.IGNORECASE | re.MULTILINE
+)
+ANY_HEADING = re.compile(r"^#{1,6}[ \t]", re.MULTILINE)
 SUBJECT_TYPE = re.compile(r"^\S+ (\w+)(?:\([^)]*\))?!?:")
 QUIET_TYPES = frozenset({"test", "docs", "style", "chore", "ci", "build"})
 QUIET_DIRS = frozenset({"tests", "__tests__", "e2e", "docs", "tasks", ".claude", ".qg", ".github"})
@@ -160,15 +168,50 @@ def topic_section(cfg: Config, repo: str, base: str, sha: str) -> str:
     return "\n".join(lines)
 
 
+def given_plan(text: str) -> str | None:
+    """Returns the plan an operator gave, out of a plan.md in any shape: the text after the last
+    GIVEN_MARK (however many times generate wrapped it), the text itself when it is no generated
+    plan, None for a generated plan that holds none."""
+    _, mark, rest = text.rpartition(GIVEN_MARK)
+    if mark:
+        return rest.strip()
+    return None if text.startswith(GENERATED_TITLE) else text.rstrip()
+
+
+def walk_section(text: str) -> str:
+    """Returns what the QA agent walks in a plan: the section under the first `##` or `###`
+    heading naming a walk or steps (Topics to walk, QA walk, QA steps, How to walk it), up to the
+    next heading of its level or above; else the plan's first numbered list, up to the next
+    heading; else its Acceptance criteria section; empty when there is none."""
+    head = WALK_HEADING.search(text)
+    if head:
+        level = len(head.group(1))
+        end = re.compile(rf"^#{{1,{level}}}[ \t]", re.MULTILINE).search(text, head.end())
+        return text[head.start() : end.start() if end else len(text)].strip()
+    first = FIRST_ITEM.search(text)
+    if first:
+        end = ANY_HEADING.search(text, first.end())
+        return text[first.start() : end.start() if end else len(text)].strip()
+    head = CRITERIA_HEADING.search(text)
+    if head:
+        level = len(head.group(1))
+        end = re.compile(rf"^#{{1,{level}}}[ \t]", re.MULTILINE).search(text, head.end())
+        return text[head.start() : end.start() if end else len(text)].strip()
+    return ""
+
+
 def generate(cfg: Config, repo: str, base: str, sha: str, explicit: str | None, source: str) -> str:
     """Builds plan.md: the commit log, then the explicit plan when one was given, else the paths.
 
-    `source` says where the base came from, so the plan states what it was measured against.
+    `source` says where the base came from, so the plan states what it was measured against. An
+    explicit plan that is itself a generated plan.md is unwrapped first, so it is wrapped once.
     """
-    title = [f"# Plan generated from {source}", ""]
+    title = [f"{GENERATED_TITLE}{source}", ""]
+    if explicit is not None:
+        explicit = given_plan(explicit)
     if explicit is not None:
         commits = commit_section(repo, base, sha)
-        return "\n".join([*title, commits, "## Plan given with --plan", "", explicit.rstrip(), ""])
+        return "\n".join([*title, commits, GIVEN_MARK, "", explicit, ""])
     topic_text = topic_section(cfg, repo, base, sha)
     return "\n".join(
         [*title, topic_text, commit_section(repo, base, sha), surface_section(cfg, repo, base, sha)]

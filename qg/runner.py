@@ -162,9 +162,9 @@ def candidates(runs: list[RunState], now: datetime) -> list[RunState]:
     """Returns the queued runs that may start at `now`, verifications first, each kind FIFO.
 
     A plain verification still held (`queue.hold_left`) is left out, and while one is held so is
-    every nightly run.
+    every nightly run, and always a phase run of a release (see `queue.runnable`).
     """
-    queued = [run for run in runs if run.status == "queued"]
+    queued = [run for run in runs if run.status == "queued" and queue.runnable(run)]
     held = {run.id for run in queued if queue.hold_left(run, now)}
     ready = [run for run in queued if run.id not in held and not (held and run.mode == "nightly")]
     return sorted(ready, key=lambda run: (run.mode == "nightly", run.id))
@@ -187,7 +187,7 @@ def start_next(children: Children) -> None:
     with queue.locked():
         runs = queue.list_runs()
         waiting = candidates(runs, datetime.now(UTC))
-        running = [run for run in runs if run.status == "running"]
+        running = [run for run in runs if run.status == "running" and queue.runnable(run)]
         if not waiting:
             return
         disk = admission.disk_reason(admission.free_disk())
@@ -213,7 +213,7 @@ def start_next(children: Children) -> None:
             """Marks the run running and spawns its executor."""
             request = queue.load_request(chosen.id)
             cfg = config.parse(request.config, f"request of run {chosen.id}")
-            extra = cfg.extra_minutes(request.mode, request.stress)
+            extra = cfg.extra_minutes(request.mode, request.stress, request.repeat)
             minutes = cfg.deadline_minutes(request.stage_set, request.qa_scale, extra)
             queue.update(chosen.id, lambda state: _mark_running(state, minutes, slot))
             children[chosen.id] = spawn(chosen.id, cfg.resources)
@@ -242,9 +242,11 @@ def reap(children: Children) -> None:
 
 
 def _executor_gone(state: RunState) -> bool:
-    """Tells whether the executor of a running run is gone: by its pid, else by its scope."""
+    """Tells whether the executor of a running run is gone: by its pid, else by its scope. A phase
+    run of a release is walked in its release's executor, so either id names its executor."""
     if state.executor_pid is not None:
-        return not proc.executor_alive(state.executor_pid, state.id)
+        owners = [state.id, *([state.release] if not queue.runnable(state) else [])]
+        return not any(proc.executor_alive(state.executor_pid, owner) for owner in owners)
     return proc.scope_dead(state.id)
 
 

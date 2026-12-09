@@ -100,8 +100,6 @@ class Detected:
     root_sources: int = 0
 
 
-SKILL = Path(__file__).resolve().parent.parent / "skills" / "qg"
-SKILLS_DIR = Path.home() / ".claude" / "skills"
 AGENT_FILES = (
     "CLAUDE.md",
     "AGENTS.md",
@@ -509,23 +507,6 @@ def agent_note(
     return text + gap + note
 
 
-def skill_line(skills: Path, write: bool) -> str:
-    """Returns what happened to the qg skill under the agent's `skills` directory: linked to
-    this checkout when it is missing and `write` is set, else only told."""
-    target = skills / "qg"
-    if not (SKILL / "SKILL.md").is_file():
-        die(f"{SKILL}/SKILL.md not found: install qg editable from its repository")
-    if target.is_symlink() and target.resolve() == SKILL:
-        return f"skill     {target} is installed"
-    if target.exists() or target.is_symlink():
-        return f"skill     {target} exists and is not this qg's skill: left alone"
-    if not write:
-        return f"skill     {target} is not installed: dry run, not linked to {SKILL}"
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.symlink_to(SKILL, target_is_directory=True)
-    return f"skill     {target} -> {SKILL}: installed"
-
-
 def ignore_text(patterns: tuple[str, ...]) -> str:
     """Returns the proposed .qgignore holding `patterns`, one per line."""
     return "".join(f"{pattern}\n" for pattern in patterns)
@@ -574,8 +555,19 @@ def choose(
     return GENERIC, profile, detect(repo, entries, profile)
 
 
-def run(repo: str, chosen: str | None, write: bool, count: bool) -> int:
-    """Detects, proposes, optionally writes and counts; prints every step; returns 0."""
+@dataclass(frozen=True)
+class Outcome:
+    """What init detected with the profile it chose, and the repository paths it wrote (on a dry
+    run, the ones it would write)."""
+
+    profile: str
+    found: Detected
+    files: tuple[str, ...]
+
+
+def run(repo: str, chosen: str | None, write: bool, count: bool) -> Outcome:
+    """Detects, proposes, optionally writes and counts; prints every step; returns what it
+    detected and wrote."""
     if chosen is not None and not config.PROFILE.match(chosen):
         die(f"--profile {chosen!r} is not a profile name")
     ref = config.protected_ref(repo)
@@ -610,6 +602,7 @@ def run(repo: str, chosen: str | None, write: bool, count: bool) -> int:
     for item in proposal.review:
         print(f"review    {item}")
     cfg = proposal.config
+    files: list[str] = []
     if text is not None and not proposal.added:
         done = cfg.rules is not None and (cfg.lite is not None or cfg.affected.backend is None)
         print(f"proposed  nothing{': already configured' if done else ''}")
@@ -625,6 +618,7 @@ def run(repo: str, chosen: str | None, write: bool, count: bool) -> int:
         )
         for line in diff:
             print(line if line.endswith("\n") else f"{line}\n{NO_NEWLINE}\n", end="")
+        files.append(VERIFY_PATH)
         if write:
             print(f"written   {_write(repo, branch, existing, VERIFY_PATH, proposal.text)}")
         else:
@@ -639,12 +633,15 @@ def run(repo: str, chosen: str | None, write: bool, count: bool) -> int:
         )
         if noted is None:
             print(f"agents    {name} holds the qg note already")
-        elif write:
+            continue
+        files.append(name)
+        if write:
             print(f"agents    {_write(repo, branch, held, name, noted)}: qg note written")
         else:
             print(f"agents    {name}: dry run, the qg note is not written")
     print(ignore_line(repo, branch, entries, found.ignore, write))
-    print(skill_line(SKILLS_DIR, write))
+    if found.ignore and not any(path == IGNORE_FILE for _, _, path in entries):
+        files.append(IGNORE_FILE)
     print(_runner_note())
     if cfg.rules is None:
         print("baseline  skipped: no rules")
@@ -656,7 +653,7 @@ def run(repo: str, chosen: str | None, write: bool, count: bool) -> int:
     print("next steps:")
     print(
         f"  1. commit {VERIFY_PATH} (and {IGNORE_FILE} when proposed) to {branch}: qg reads them "
-        "only from there, qg never commits"
+        "only from there; qg init never commits, qg setup does"
     )
     print(
         f"  2. before that commit lands, {paths.SERVICE_UNIT} must run a qg that knows these keys: "
@@ -667,4 +664,4 @@ def run(repo: str, chosen: str | None, write: bool, count: bool) -> int:
         "  4. `qg rules baseline` tracks the burn-down; set rules.enforce: true on "
         f"{branch} to make a new violation fail the static stage"
     )
-    return 0
+    return Outcome(profile_name, found, tuple(files))

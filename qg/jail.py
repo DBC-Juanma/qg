@@ -2,13 +2,15 @@
 
 import json
 import os
+import re
 import shutil
 import sys
 import time
 import uuid
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from qg import paths, proc
 from qg.settings import Tools
@@ -32,6 +34,12 @@ REAL_EXPIRY_MS = 10**12
 LIMIT_TRANSCRIPT = Path("projects") / "-qg-qa" / "limits.jsonl"
 DEFAULT_LIMIT_TEXT = "You've hit your session limit"
 LIMIT_API_ERROR = "usage_limit_reached"
+RESET = re.compile(
+    r"resets (?:(?P<month>[A-Z][a-z]{2}) (?P<day>\d{1,2}),? (?:at )?)?(?P<hour>\d{1,2})"
+    r"(?::(?P<minute>\d{2}))?\s*(?P<half>am|pm)\s*\((?P<zone>[^)]+)\)",
+    re.IGNORECASE,
+)
+MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
 
 
 class JailError(Exception):
@@ -298,6 +306,26 @@ def wait_for_new_login(
         if clock() >= end:
             return False
         sleep(SWITCH_POLL_SECONDS)
+
+
+def reset_at(said: str, now: datetime) -> datetime | None:
+    """Returns when the usage limit the CLI reported in `said` resets (`resets 8am (Asia/X)`,
+    `resets Dec 9, 5:30pm (UTC)`), the next such moment after the aware `now`; None when `said`
+    names no reset or an unknown time zone."""
+    found = RESET.search(said)
+    if found is None:
+        return None
+    try:
+        zone = ZoneInfo(found["zone"].strip())
+    except (ZoneInfoNotFoundError, ValueError):
+        return None
+    hour = int(found["hour"]) % 12 + (12 if found["half"].lower() == "pm" else 0)
+    local = now.astimezone(zone)
+    at = local.replace(hour=hour, minute=int(found["minute"] or 0), second=0, microsecond=0)
+    if found["month"]:
+        at = at.replace(month=MONTHS.index(found["month"].lower()) + 1, day=int(found["day"]))
+        return at if at > local else at.replace(year=at.year + 1)
+    return at if at > local else at + timedelta(days=1)
 
 
 def discard_home(home: Path) -> None:

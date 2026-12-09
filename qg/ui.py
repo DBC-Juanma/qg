@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
-from qg import config, deployed, escapes, gate, git, paths, proc, queue, report
+from qg import config, deployed, escapes, gate, git, paths, proc, queue, release, report
 from qg.queue import RunState
 from qg.util import elapsed, human, parse_iso
 
@@ -309,16 +309,31 @@ def _banner(items: list[str]) -> str:
     return f'<div class="banner"><strong>Needs attention</strong><ul>{lines}</ul></div>'
 
 
+def _walk(run: RunState, runs: list[RunState]) -> str:
+    """Returns the line under release `run` saying how far it walked its phases, none for any
+    other run."""
+    return f"<br>{_e(release.progress(run, runs))}" if run.mode == "release" else ""
+
+
 def _project_row(
     repo: str, runs: list[RunState], deploys: list[escapes.Deploy], now: datetime
 ) -> str:
     """Returns the projects-table row of `repo`."""
     tz = now.tzinfo
     mine = [run for run in runs if run.repo == repo]
-    queued = sum(1 for run in mine if run.status == "queued")
-    running = [run for run in mine if run.status == "running"]
-    current = f"{queued} queued" + "".join(
-        f"<br>running {_run_link(run.id)} {_e(run.stage or 'starting')}" for run in running
+    queued = [run for run in mine if run.status == "queued" and queue.runnable(run)]
+    running = [run for run in mine if run.status == "running" and queue.runnable(run)]
+    current = (
+        f"{len(queued)} queued"
+        + "".join(
+            f"<br>running {_run_link(run.id)} {_e(run.stage or 'starting')}{_walk(run, runs)}"
+            for run in running
+        )
+        + "".join(
+            f"<br>queued {_run_link(run.id)}{_walk(run, runs)}"
+            for run in queued
+            if run.mode == "release"
+        )
     )
     ref = protected(repo)
     branch = git.branch_of(repo, ref) if ref else None

@@ -4,6 +4,7 @@ Every decision fails closed: a diff git cannot compute counts as touched.
 """
 
 import fnmatch
+import functools
 import json
 import re
 
@@ -95,7 +96,7 @@ def attributed(
 ) -> set[str]:
     """Returns the `PRD:PHASE` keys a commit subject names by phase tag, branch name or finding id.
 
-    A ticket tag (`YED-76 P1`) names its key. A `PRD-P1` or `PRD:P1` tag counts only for a phase
+    A ticket tag (`ABC-12 P1`) names its key. A `PRD-P1` or `PRD:P1` tag counts only for a phase
     in `known`; a match of a `branch_forms` regex (its `prd` group, on the upper-cased subject)
     names every phase in `known` of that PRD. Empty when it names none: such a commit belongs
     to every phase.
@@ -107,9 +108,21 @@ def attributed(
         named = {match["prd"] for match in re.finditer(form, upper)}
         keys |= {key for key in known if key.partition(":")[0] in named}
     for finding, held in owners.items():
-        if re.search(rf"(?<![A-Za-z0-9-]){re.escape(finding)}(?![A-Za-z0-9])", subject):
+        if _finding_pattern(finding).search(subject):
             keys |= held
     return keys
+
+
+@functools.cache
+def _finding_pattern(finding: str) -> re.Pattern[str]:
+    """Returns the pattern of finding id `finding` standing alone in a commit subject."""
+    return re.compile(rf"(?<![A-Za-z0-9-]){re.escape(finding)}(?![A-Za-z0-9])")
+
+
+@functools.cache
+def _commit_files(repo: str, sha: str) -> tuple[str, ...]:
+    """Returns the files commit `sha` of `repo` changed against its first parent."""
+    return tuple(git.out(repo, "diff", "--name-only", "--no-renames", f"{sha}^", sha).splitlines())
 
 
 def _inert(repo: str, shas: tuple[str, ...]) -> set[str]:
@@ -133,8 +146,7 @@ def _commits(repo: str, older: str, newer: str, index: tuple, forms: tuple, iner
     log = git.out(repo, "log", "--first-parent", "--format=%H%x1f%s", f"{older}..{newer}")
     for line in log.splitlines():
         sha, _, subject = line.partition("\x1f")
-        files = git.out(repo, "diff", "--name-only", "--no-renames", f"{sha}^", sha).splitlines()
-        files = live(files, inert)
+        files = live(list(_commit_files(repo, sha)), inert)
         if files:
             yield attributed(subject, *index, forms), files
 

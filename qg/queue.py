@@ -59,6 +59,7 @@ class StageState:
     reused_from: str | None = None
     owners: list[str] = field(default_factory=list)
     flakes: dict[str, str] = field(default_factory=dict)
+    outcomes: dict[str, str] = field(default_factory=dict)
 
 
 def stage_text(stage: StageState) -> str:
@@ -100,6 +101,11 @@ class Request:
     phases: list[str] = field(default_factory=list)
     stress: int = 1
     worktree: str = ""
+    scenarios: list[str] = field(default_factory=list)
+    repeat: int = 1
+
+
+ON_DEMAND = ("nightly", "battery")
 
 
 @dataclass
@@ -223,12 +229,41 @@ def save(state: RunState) -> None:
 
 
 def update(run_id: str, mutate: Callable[[RunState], None]) -> RunState:
-    """Applies `mutate` to the run's state under the queue lock, saves it and returns it."""
+    """Applies `mutate` to the run's state under the queue lock, saves it and returns it.
+
+    A release run it finishes cancels the phase runs it left queued (see `_drop_phases`); the
+    executor's `finalize` saves directly and ends them itself (`executor._close_unwalked`).
+    """
     with locked():
         state = load(run_id)
+        was = state.status
         mutate(state)
         save(state)
+        if was not in FINISHED and state.status in FINISHED:
+            _drop_phases(state)
         return state
+
+
+def _release_end(parent: RunState) -> str:
+    """Returns how finished release run `parent` ended, the reason its phase runs cancel with."""
+    if parent.status == "superseded":
+        return f"release run {parent.id} ended superseded by run {parent.superseded_by}"
+    told = f": {parent.error}" if parent.error else ""
+    return f"release run {parent.id} ended {parent.status}{told}"
+
+
+def _drop_phases(parent: RunState) -> None:
+    """Cancels the phase runs finished release run `parent` left queued: the runner never starts
+    them (`runnable`) and no release executor walks them any more."""
+    if parent.mode != "release":
+        return
+    with locked():
+        for kid in list_runs():
+            if kid.release == parent.id and kid.mode == "phase" and kid.status == "queued":
+                kid.status = "cancelled"
+                kid.error = _release_end(parent)
+                kid.ended = now_iso()
+                save(kid)
 
 
 def set_waiting(run_id: str, key: str, reason: str | None) -> None:
@@ -296,6 +331,7 @@ def _quarantine(run_id: str, exc: Exception) -> RunState:
             ended=now_iso(),
         )
         save(state)
+        _drop_phases(state)
         print(f"qg: run {run_id}: {message}", file=sys.stderr)
         return state
 
@@ -381,6 +417,7 @@ def enqueue(request: Request, plan_text: str | None = None) -> tuple[RunState, l
                     old.superseded_by = request.id
                     old.ended = now_iso()
                     save(old)
+                    _drop_phases(old)
                     superseded.append(old.id)
         paths.logs_dir(request.id).mkdir(parents=True)
         atomic_write(paths.request_file(request.id), json.dumps(asdict(request), indent=2) + "\n")
@@ -412,6 +449,10 @@ def enqueue(request: Request, plan_text: str | None = None) -> tuple[RunState, l
             phases=list(request.phases),
             stages={name: StageState() for name in ("setup", *request.stage_set)},
         )
+        if (parent := _ended_release(request)) is not None:
+            state.status = "cancelled"
+            state.error = _release_end(parent)
+            state.ended = now_iso()
         save(state)
         cycles.append_run(
             request.id,
@@ -424,6 +465,23 @@ def enqueue(request: Request, plan_text: str | None = None) -> tuple[RunState, l
             request.phase,
         )
         return state, superseded
+
+
+def _ended_release(request: Request) -> RunState | None:
+    """Returns the release run of phase request `request` when it already finished: a phase
+    queued after its release ended would wait forever."""
+    if request.mode != "phase" or not request.release:
+        return None
+    if not paths.state_file(request.release).exists():
+        return None
+    parent = load(request.release)
+    return parent if parent.status in FINISHED else None
+
+
+def runnable(run: RunState) -> bool:
+    """Tells whether the runner may start `run`: every run but a phase run of a release, whose QA
+    the release run walks on its own stack (see `executor._release_qa`)."""
+    return not (run.mode == "phase" and run.release)
 
 
 def holds(request: Request) -> bool:
@@ -458,8 +516,8 @@ def hold_text(seconds: int) -> str:
 def position(state: RunState) -> tuple[int, int]:
     """Returns how many queued runs are ahead of `state` and how many runs are running."""
     runs = list_runs()
-    ahead = sum(1 for r in runs if r.status == "queued" and r.id < state.id)
-    running = sum(1 for r in runs if r.status == "running")
+    ahead = sum(1 for r in runs if r.status == "queued" and runnable(r) and r.id < state.id)
+    running = sum(1 for r in runs if r.status == "running" and runnable(r))
     return ahead, running
 
 

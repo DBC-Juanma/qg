@@ -1,5 +1,5 @@
 [Unit]
-Description=Daily token burn report of Claude Code sessions (dbc-workflow)
+Description=Daily token burn report of Claude Code sessions (qg)
 
 [Service]
 Type=oneshot

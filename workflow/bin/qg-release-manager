@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Name the release manager session (operator only; the dbc-workflow guard denies it to every session).
+"""Name the release manager session (operator only; the qg guard denies it to every session).
 
 Usage:
   qg-release-manager                 show the session that holds the role
   qg-release-manager SESSION_ID      name that session release manager
   qg-release-manager --clear         nobody holds the role
 The operator runs it from the prompt with `! qg-release-manager SESSION_ID`, or in a terminal.
-A session shows its id with /dbc-workflow:whoami. The file is QG_STATE_ROOT (~/.local/state/qg)/release-manager,
+A session shows its id with /qg:whoami. The file is QG_STATE_ROOT (~/.local/state/qg)/release-manager,
 one line: `SESSION_ID CLAIMED_AT`.
 """
 

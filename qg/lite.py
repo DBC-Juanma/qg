@@ -9,12 +9,14 @@ exactly as verify.json configures them.
 
 import fcntl
 import fnmatch
+import json
+import os
 import shutil
 import signal
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from types import FrameType
 
@@ -34,7 +36,7 @@ from qg import (
 from qg.config import Config
 from qg.probe import scratch
 from qg.sandbox import Sandbox, install_deps, venv_for
-from qg.util import human, read_tail
+from qg.util import human, now_iso, read_tail
 
 SLOTS = 2
 PREFIX = "lite-"
@@ -53,6 +55,45 @@ class Step:
     summary: str
     lines: tuple[str, ...] = ()
     seconds: float = 0.0
+
+
+@dataclass(frozen=True)
+class LedgerStep:
+    """One step of a lite as its ledger line keeps it: its name, status and seconds."""
+
+    name: str
+    status: str
+    seconds: float
+
+
+@dataclass(frozen=True)
+class LedgerRecord:
+    """One lite as the durable ledger keeps it: what it checked, when and for how long, its
+    verdict (green, red or interrupted), its steps, and the agent it ran with that agent's cost
+    (none: lite runs no agent)."""
+
+    id: str
+    repo: str
+    ref: str
+    sha: str
+    base: str
+    started: str
+    seconds: float
+    verdict: str
+    failed: list[str]
+    steps: list[LedgerStep] = field(default_factory=list)
+    agent: str = "none"
+    agent_cost_usd: float = 0.0
+
+
+def _record(entry: LedgerRecord) -> None:
+    """Appends `entry` to paths.LITE_LEDGER as one JSON line, in one O_APPEND write."""
+    line = (json.dumps(asdict(entry)) + "\n").encode()
+    fd = os.open(paths.LITE_LEDGER, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    try:
+        os.write(fd, line)
+    finally:
+        os.close(fd)
 
 
 def _cancel(signum: int, frame: FrameType | None) -> None:
@@ -259,25 +300,32 @@ def _header(where: str, ref: str, sha: str, base: tuple[str, str], changed: list
         print("note      the worktree has uncommitted changes: lite checks only the commit")
 
 
-def _check(box: Sandbox, cfg: Config, base: str, changed: list[str]) -> list[Step]:
-    """Installs the cached dependencies, then runs the steps one after the other."""
+def _check(box: Sandbox, cfg: Config, base: str, changed: list[str], done: list[Step]) -> None:
+    """Installs the cached dependencies, then runs the steps one after the other, appending
+    each to `done` as it ends; a failed install is a failed setup step and nothing else runs."""
     began = time.monotonic()
-    install_deps(box, cfg, box.run_dir / "logs" / "setup.log", cfg.timeouts["setup"] * 60)
+    try:
+        install_deps(box, cfg, box.run_dir / "logs" / "setup.log", cfg.timeouts["setup"] * 60)
+    except proc.Cancelled:
+        raise
+    except (Exception, SystemExit) as exc:
+        done.append(_show(Step("setup", FAILED, str(exc), seconds=time.monotonic() - began)))
+        return
     notes = "; ".join(box.notes) or "no dependencies"
-    _show(Step("setup", PASSED, notes, seconds=time.monotonic() - began))
-    steps = [
-        _step("static", lambda: static_step(box, cfg)),
-        _step("rules", lambda: rules_step(box, cfg, base)),
-        _step("checkers", lambda: checkers_step(box, base)),
-    ]
+    done.append(_show(Step("setup", PASSED, notes, seconds=time.monotonic() - began)))
+    done.append(_step("static", lambda: static_step(box, cfg)))
+    done.append(_step("rules", lambda: rules_step(box, cfg, base)))
+    done.append(_step("checkers", lambda: checkers_step(box, base)))
     tests = _step("tests", lambda: tests_step(box, cfg, changed))
-    return [*steps, tests, _step("mutants", lambda: mutants_step(box, cfg, tests))]
+    done.append(tests)
+    done.append(_step("mutants", lambda: mutants_step(box, cfg, tests)))
 
 
 def run(where: str, ref: str, since: str = "") -> int:
     """Checks commit `ref` of the repository at `where` from `since` (default: see
-    git.lite_base); returns 0 when green, 1 when red."""
-    began = time.monotonic()
+    git.lite_base); returns 0 when green, 1 when red. Once its checks began, it appends its
+    record to paths.LITE_LEDGER however it ends."""
+    began, started = time.monotonic(), now_iso()
     signal.signal(signal.SIGTERM, _cancel)
     signal.signal(signal.SIGINT, _cancel)
     proc.lower_priority()
@@ -296,6 +344,8 @@ def run(where: str, ref: str, since: str = "") -> int:
     with _slot():
         _sweep()
         (home / "logs").mkdir(parents=True)
+        steps: list[Step] = []
+        verdict = "red"
         try:
             with scratch(repo, sha, home / "src") as src:
                 box = Sandbox(
@@ -310,12 +360,30 @@ def run(where: str, ref: str, since: str = "") -> int:
                     limits=cfg.resources.lanes,
                     base=base[0],
                 )
-                steps = _check(box, cfg, base[0], changed)
+                _check(box, cfg, base[0], changed, steps)
+            verdict = "red" if any(step.status == FAILED for step in steps) else "green"
+        except proc.Cancelled:
+            verdict = "interrupted"
+            raise
         finally:
             proc.stop_lanes(lite_id)
-    failed = [step.name for step in steps if step.status == FAILED]
+            failed = [step.name for step in steps if step.status == FAILED]
+            _record(
+                LedgerRecord(
+                    id=lite_id,
+                    repo=repo,
+                    ref=ref,
+                    sha=sha,
+                    base=base[0],
+                    started=started,
+                    seconds=round(time.monotonic() - began, 2),
+                    verdict=verdict,
+                    failed=failed,
+                    steps=[LedgerStep(s.name, s.status, round(s.seconds, 2)) for s in steps],
+                )
+            )
     took = human(time.monotonic() - began)
-    verdict = f"RED: {', '.join(failed)} failed" if failed else "GREEN"
-    print(f"{verdict} ({took}; lite gives no deploy verdict: `qg verify` runs the gate)")
+    said = f"RED: {', '.join(failed)} failed" if failed else "GREEN"
+    print(f"{said} ({took}; lite gives no deploy verdict: `qg verify` runs the gate)")
     print(f"logs      {home / 'logs'}")
     return 1 if failed else 0

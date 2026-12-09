@@ -241,6 +241,12 @@ def qa_problems(source: RunState, request: Request, cfg: Config, new_plan: str) 
         return ["its QA did not pass"]
     if any(run.id > source.id for run in _verdicts(request)):
         return ["a newer run of the cycle reached a QA verdict"]
+    return _standing_problems(source, request, cfg, new_plan)
+
+
+def _standing_problems(source: RunState, request: Request, cfg: Config, new_plan: str) -> list[str]:
+    """Returns why the passed QA of `source`, the newest verdict of the cycle, does not stand for
+    `request`: every check of `qa_problems` after those two."""
     origin = _source(source)
     if origin is None:
         return ["its request cannot be read"]
@@ -266,13 +272,17 @@ def phase_qa(request: Request, cfg: Config, new_plan: str) -> tuple[str, StageSt
     """Returns the run and QA stage of the same cycle on an earlier commit that still stand.
 
     The newest earlier run of the cycle whose QA reached a verdict decides and no older run is
-    consulted: `qa_problems` says whether it stands. `new_plan` is the plan the operator gives
-    this run.
+    consulted: it stands as `qa_problems` decides, the runs read once. `new_plan` is the plan the
+    operator gives this run.
     """
     verdicts = _verdicts(request)
-    if not verdicts or qa_problems(verdicts[0], request, cfg, new_plan):
+    if not verdicts:
         return None
-    return verdicts[0].id, verdicts[0].stages["qa"]
+    newest = verdicts[0]
+    held = newest.stages["qa"]
+    if held.status != "passed" or _standing_problems(newest, request, cfg, new_plan):
+        return None
+    return newest.id, held
 
 
 def reused(stage_state: StageState, source: str, wanted: str, now: str) -> StageState:

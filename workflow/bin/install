@@ -6,14 +6,14 @@ repo=$(cd "$here/../.." && pwd)
 bin="$HOME/.local/bin"
 mkdir -p "$bin" "$HOME/.config/systemd/user"
 
-if claude plugin marketplace list | grep -q '^ *❯\? *dbc\b'; then
-  claude plugin marketplace update dbc
+if claude plugin marketplace list | grep -q '^ *❯\? *qg\b'; then
+  claude plugin marketplace update qg
 else
   claude plugin marketplace add "$repo"
 fi
-claude plugin install dbc-workflow@dbc
-claude plugin install dbc-lsp@dbc
-claude plugin disable dbc-lsp@dbc
+claude plugin install qg@qg
+claude plugin install qg-lsp@qg
+claude plugin disable qg-lsp@qg
 
 for tool in "$here"/*; do
   name=$(basename "$tool")

@@ -6,7 +6,6 @@ import html
 import json
 import os
 import re
-import shutil
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC
 from pathlib import Path
@@ -17,13 +16,12 @@ from qg import acs, config, cycles, git, ownership, paths, proc, queue, redact, 
 from qg.cycles import Cycle
 from qg.queue import Request, RunState, StageState
 from qg.report import Finding
-from qg.util import atomic_write, die, elapsed, human, now_iso, parse_iso
+from qg.util import atomic_write, die, elapsed, human, image_tool, now_iso, parse_iso
 
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
 TEXT_SUFFIX = ".txt"
 TEXT_PREFIX = "txt:"
 TEXT_MAX_BYTES = 40 * 1024
-IMAGE_TOOLS = ("ffmpeg", "magick", "convert")
 EVIDENCE_MAX_BYTES = 10 * 1024 * 1024
 REJECTED = "rejected"
 MAX_WIDTH = 1280
@@ -160,11 +158,6 @@ class Merged:
     def reached(self, state: str) -> Mention | None:
         """Returns the first mention in which the finding was in `state`, None when never."""
         return next((m for m in self.history if m.state == state), None)
-
-
-def image_tool() -> str | None:
-    """Returns the first of ffmpeg, magick, convert found on PATH, None when there is none."""
-    return next((name for name in IMAGE_TOOLS if shutil.which(name)), None)
 
 
 def _convert_command(tool: str, source: Path, target: Path) -> list[str]:

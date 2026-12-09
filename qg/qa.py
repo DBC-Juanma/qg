@@ -8,6 +8,7 @@ import os
 import re
 import signal
 import subprocess
+import textwrap
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -39,7 +40,7 @@ from qg import (
 from qg.config import Config, Qa, parse
 from qg.cycle_page import Merged
 from qg.names import closest
-from qg.plan import MAX_TOPICS
+from qg.plan import MAX_TOPICS, TOPIC_TITLE, given_plan, walk_section
 from qg.queue import Request
 from qg.report import RUNNER_PREFIXES, SEVERITIES, Finding, load_findings, save_findings
 from qg.sandbox import Sandbox, base_env
@@ -64,7 +65,9 @@ CLOCK_TICK_SECONDS = 10
 STOP_MARGIN_SECONDS = 120
 EARLY_FRACTION = 0.75
 PLAN_LIMIT = 60_000
-STAT_LINES = 200
+CHANGED_FILES = 100
+CHARTER_END = "End of the charter."
+ROUTE_WIDTH = 100
 LOG_WINDOW_BYTES = 16 << 20
 EXCERPT_LINES = 300
 MAX_LOG_FINDINGS = 40
@@ -193,6 +196,14 @@ def allowed_origins(qa: Qa, values: dict[str, str]) -> tuple[str, ...]:
     """Returns the origins of the run's app, api and surfaces, the only ones the browser may use."""
     urls = (qa.app_url, qa.api_url, *(surface.url for surface in qa.surfaces))
     return tuple(dict.fromkeys(origin(fill(url, values)) for url in urls))
+
+
+def link_evidence(qa_dir: Path, evidence: Path) -> None:
+    """Links `qa_dir`/evidence to `evidence`, so a screenshot the agent names `evidence/<name>` from
+    its read-only working directory is written into the evidence directory."""
+    link = qa_dir / "evidence"
+    if not (link.is_symlink() and link.readlink() == evidence):
+        link.symlink_to(evidence, target_is_directory=True)
 
 
 def mcp_config(evidence: Path, npx: str, origins: tuple[str, ...]) -> dict[str, Any]:
@@ -341,30 +352,103 @@ def stopped_early(elapsed: float, budget: float, ended_by_itself: bool) -> bool:
     return ended_by_itself and elapsed < EARLY_FRACTION * budget
 
 
-def plan_text(box: Sandbox, plan: str) -> str:
-    """Returns the plan file's text, from the sandbox when it lies inside the repository."""
+def read_plan(box: Sandbox, plan: str) -> str | None:
+    """Returns the whole plan file, from the sandbox when it lies inside the repository; None
+    when no plan was given or the file cannot be read."""
     if not plan:
-        return "No plan file was given."
+        return None
     path = Path(plan)
     if path.is_relative_to(box.repo):
         inside = box.src / path.relative_to(box.repo)
         if inside.is_file():
             path = inside
-    if not path.is_file():
-        return f"The plan file {plan} could not be read."
-    text = path.read_text(errors="replace")
+    return path.read_text(errors="replace") if path.is_file() else None
+
+
+def _cut(text: str) -> str:
+    """Returns `text`, cut at PLAN_LIMIT characters with a line saying so."""
     if len(text) > PLAN_LIMIT:
         return text[:PLAN_LIMIT] + f"\n\n[plan cut at {PLAN_LIMIT} characters]"
     return text
 
 
+def plan_text(box: Sandbox, plan: str) -> str:
+    """Returns the plan file's text cut at PLAN_LIMIT, or a line saying there is none."""
+    if not plan:
+        return "No plan file was given."
+    text = read_plan(box, plan)
+    return f"The plan file {plan} could not be read." if text is None else _cut(text)
+
+
+def route_list(text: str, name: str) -> str:
+    """Returns the route table `name` compact for the charter: a JSON file's string values that
+    are paths, once each in their order, as code spans; any other file's text as it is."""
+    if not name.endswith(".json"):
+        return text.strip()
+    found: list[str] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            node = list(node.values())
+        if isinstance(node, list):
+            for item in node:
+                walk(item)
+        elif isinstance(node, str) and node.startswith("/"):
+            found.append(node)
+
+    try:
+        walk(json.loads(text))
+    except ValueError as exc:
+        raise QaFailure(f"stages.qa.routes {name} is not valid JSON: {exc}") from exc
+    return ", ".join(f"`{path}`" for path in dict.fromkeys(found))
+
+
+def _bullet(text: str) -> str:
+    """Returns `text` as a markdown bullet wrapped at ROUTE_WIDTH, so a Read never cuts a line."""
+    return "\n".join(
+        textwrap.wrap(
+            text,
+            ROUTE_WIDTH,
+            initial_indent="- ",
+            subsequent_indent="  ",
+            break_long_words=False,
+            break_on_hyphens=False,
+        )
+    )
+
+
+def _routes(box: Sandbox, name: str) -> str:
+    """Returns the charter line naming the app's routes from the file `name` of the checkout;
+    a name that leads out of the checkout, a link among them, is refused."""
+    file = (box.src / name).resolve()
+    if not file.is_relative_to(box.src.resolve()) or not file.is_file():
+        raise QaFailure(f"stages.qa.routes names {name}, which is not a file of this commit")
+    listed = route_list(file.read_text(errors="replace"), name)
+    body = [
+        f"  {line}"
+        for paragraph in listed.splitlines()
+        for line in textwrap.wrap(
+            paragraph, ROUTE_WIDTH - 2, break_long_words=False, break_on_hyphens=False
+        )
+    ]
+    head = _bullet(f"routes of the app ({name}; a `:name` part is filled from what the app shows):")
+    return "\n".join([head, *body])
+
+
+def _walk_note(walk: str) -> str:
+    """Returns the sentence that names the part of the plan the agent walks."""
+    first = walk.splitlines()[0]
+    if first.startswith("#"):
+        return f"The walk is the plan's section `{first}`"
+    return "The walk is the plan's numbered list"
+
+
 def _diff(box: Sandbox) -> tuple[str, list[str]]:
-    """Returns `git diff --stat` and the changed files between the merge-base and the sha."""
+    """Returns the last line of `git diff --stat` (how many files and lines changed) and the
+    changed files between the merge-base and the sha."""
     base = git.out(box.repo, "merge-base", box.sha, git.base_ref(box.repo))
     stat = git.out(box.repo, "diff", "--stat", f"{base}..{box.sha}").splitlines()
-    if len(stat) > STAT_LINES:
-        stat = [*stat[:STAT_LINES], f"[{len(stat) - STAT_LINES} more lines]"]
-    return "\n".join(stat), git.changed_files(box.repo, box.sha)
+    return (stat[-1].strip() if stat else ""), git.changed_files(box.repo, box.sha)
 
 
 def previous_before(cycle_id: str, run_id: str) -> list[Merged]:
@@ -602,23 +686,43 @@ def prompt_earlier(charter: Charter) -> str:
     return "\n\nEARLIER FINDINGS OF THIS CYCLE (also in charter.md):\n\n" + charter.earlier
 
 
-def build_charter(box: Sandbox, request: Request, cfg: Config, previous: list[Merged]) -> Charter:
-    """Builds charter.md from the feature, plan, diff, journeys, earlier findings and accounts.
+def build_charter(
+    box: Sandbox,
+    request: Request,
+    cfg: Config,
+    previous: list[Merged],
+    twin: twins.TwinRun | None = None,
+) -> Charter:
+    """Builds charter.md: the phase's own plan first, then where (the app's routes and the twin
+    origins), the accounts, the journeys, the rules, earlier findings, a short summary of the
+    changed files and the project notes.
 
-    Every journey, and every earlier finding that still blocks, is listed with the exact text the
+    The plan shown is the one the operator gave (out of any generated wrapper), or the generated
+    topics; never the commit list. A given plan with nothing to walk raises QaFailure. Every
+    journey, and every earlier finding that still blocks, is listed with the exact text the
     agent must use as `flow` in `walked`: the stage fails when one is missing there. Earlier open
     P2 and P3 findings are listed apart, as known: never re-checked nor filed again.
     """
     qa = cfg.qa_scaled(request.qa_scale)
-    headings = tuple(
-        " ".join(h.split())
-        for h in re.findall(
-            r"^### \d+\.[ \t]*(.+?)[ \t]*$", plan_text(box, request.plan), re.MULTILINE
+    raw = read_plan(box, request.plan)
+    given = None if raw is None else given_plan(raw)
+    walk = walk_section(raw if given is None else given) if raw is not None else ""
+    if given is not None and not walk:
+        raise QaFailure(
+            f"the plan {request.plan} has nothing to walk: no section headed with a walk or steps "
+            "(Topics to walk, QA walk, QA steps, How to walk it), no numbered list and no "
+            "Acceptance criteria section. Add one, so "
+            "the QA agent walks the phase and not a commit list."
         )
-    )
+    shown = _cut(given if given is not None else walk or plan_text(box, request.plan))
+    headings = tuple(" ".join(h.split()) for h in TOPIC_TITLE.findall(shown))
     topic_count = len(headings)
     selection = stages.select_specs(
-        cfg, request.repo, request.sha, lambda spec: (box.src / spec).is_file()
+        cfg,
+        request.repo,
+        request.sha,
+        git.change_paths(request.repo, request.base, request.sha),
+        lambda spec: (box.src / spec).is_file(),
     )
     stat, changed = _diff(box)
     critical = set(cfg.playwright.critical if cfg.playwright else ())
@@ -652,16 +756,36 @@ def build_charter(box: Sandbox, request: Request, cfg: Config, previous: list[Me
         f"Run {request.id}, commit {request.sha}, branch {request.branch}, env {request.env}.",
         f"Retest of run {request.retest_of}." if request.retest_of else "",
         "",
+        "This charter has {count} lines. Read all of it before you walk: a Read returns only part",
+        f'of a long file, so read it again with `offset` until its last line, "{CHARTER_END}"',
+        "",
+        "## Feature plan",
+        "",
+        *(
+            [
+                f"{_walk_note(walk)}: every planned flow comes from it. The sections after",
+                "the plan say where, as whom and how to record what you walk.",
+                "",
+            ]
+            if walk
+            else []
+        ),
+        shown,
+        "",
         "## Where",
         "",
         f"- app: {fill(qa.app_url, box.values)}",
         f"- api: {fill(qa.api_url, box.values)}",
         *[
-            f"- {surface.name}: {fill(surface.url, box.values)}"
-            + (f" ({fill(surface.notes, box.values)})" if surface.notes else "")
+            _bullet(
+                f"{surface.name}: {fill(surface.url, box.values)}"
+                + (f" ({fill(surface.notes, box.values)})" if surface.notes else "")
+            )
             for surface in qa.surfaces
         ],
+        *([_routes(box, qa.routes)] if qa.routes else []),
         "",
+        *([twins.charter_section(twin).strip(), ""] if twin is not None else []),
         "## Accounts",
         "",
         "| role | name | email | password |",
@@ -689,7 +813,7 @@ def build_charter(box: Sandbox, request: Request, cfg: Config, previous: list[Me
         "",
         "## Plan changes to walk",
         "",
-        "The feature plan below lists what changed since the last deploy. In addition to the",
+        "The feature plan above lists what changed since the last deploy. In addition to the",
         "journeys above:",
         "",
         "1. Derive from the plan every **user-facing change**: a new screen, control, setting,",
@@ -756,19 +880,12 @@ def build_charter(box: Sandbox, request: Request, cfg: Config, previous: list[Me
         ),
         "",
         *([earlier, ""] if earlier else []),
-        "## Feature plan",
-        "",
-        plan_text(box, request.plan),
-        "",
         "## What changed",
         "",
-        "```",
-        stat,
-        "```",
-        "",
-        "Changed files:",
-        "",
-        *[f"- {name}" for name in changed],
+        *([] if stat or changed else ["No file differs from the base branch."]),
+        *([stat, ""] if stat else []),
+        *[f"- {name}" for name in changed[:CHANGED_FILES]],
+        *([f"[{len(changed) - CHANGED_FILES} more files]"] if len(changed) > CHANGED_FILES else []),
         "",
     ]
     next_finding, next_improvement = next_ids(previous)
@@ -779,8 +896,11 @@ def build_charter(box: Sandbox, request: Request, cfg: Config, previous: list[Me
         "",
         notes,
         "",
+        CHARTER_END,
     ]
-    return Charter("\n".join(lines), required, has_plan, topic_count, headings, earlier)
+    text = "\n".join(lines)
+    text = text.replace("{count}", str(len(text.splitlines())), 1)
+    return Charter(text, required, has_plan, topic_count, headings, earlier)
 
 
 def _group_alive(pgid: int) -> bool:
@@ -1404,12 +1524,14 @@ def _why_blocked(flows: list[Walked]) -> str:
 
 
 def _gap(severity: str, flow: str, why: str, actual: str = "") -> Finding:
-    """Returns the runner's finding for work the agent did not do: `not walked: <why>`."""
-    ident = "G-" + hashlib.sha1(f"gap|{_norm(flow)}|{_norm(why)}".encode()).hexdigest()[:8]
+    """Returns the runner's finding for work the agent did not do: `not walked: <why>`, or `why`
+    as given when it already says how far the flow was walked."""
+    key = _norm(why.removeprefix("partly walked: "))
+    ident = "G-" + hashlib.sha1(f"gap|{_norm(flow)}|{key}".encode()).hexdigest()[:8]
     return Finding(
         id=ident,
         severity=severity,
-        title=why if why.startswith("not walked") else f"not walked: {why}",
+        title=why if why.startswith(("not walked", "partly walked")) else f"not walked: {why}",
         area=flow or "qa coverage",
         steps=[f"Walk {flow!r} as the charter describes." if flow else "Walk the charter."],
         expected="The change is walked at 1280 and 390 px with a screenshot per step.",
@@ -1467,7 +1589,8 @@ def _plan_flow_problem(walked: Walked, evidence: Path) -> str:
         return "no locale recorded"
     widths = {step.width for step in walked.steps}
     if not set(WIDTHS) <= widths:
-        return f"no step at {' and '.join(str(w) for w in WIDTHS if w not in widths)} px"
+        missing = " and ".join(str(w) for w in WIDTHS if w not in widths)
+        return f"partly walked: no step at {missing} px" if widths else f"no step at {missing} px"
     for step in walked.steps:
         found = _resolve_evidence(step.screenshot, evidence)
         if found is None or not _is_image(found):
@@ -1645,9 +1768,8 @@ def _carry(
     """Returns an earlier open finding as this run records it, and a note when a claim failed.
 
     It becomes `fixed` only when the agent reported it `fixed` with a screenshot of this run (in `evidence`, a step, or
-    named as ``evidence/<file>`` in its notes: YED-76 runs dbcd to 0088 wrote the proof there five times and the fix was
-    kept open each time), on a tree other than the one it was last seen on, and, for a log finding, when its signature
-    is gone from this run's log window. A name counts only when the file is in this run's evidence folder. Anything else
+    named as ``evidence/<file>`` in its notes, where agents often write the proof), on a tree other than the one it was
+    last seen on, and, for a log finding, when its signature is gone from this run's log window. A name counts only when the file is in this run's evidence folder. Anything else
     keeps it open.
     """
     finding = item.finding
@@ -1856,7 +1978,6 @@ def agent_problems(
         ]
     subtype = str(result.get("subtype", ""))
     cost = result.get("total_cost_usd")
-    turns = result.get("num_turns")
     problems = []
     if subtype == "error_max_turns":
         spent.append(f"{who} hit the turn cap ({max_turns})")
@@ -1869,10 +1990,6 @@ def agent_problems(
         problems.append("claude reported no total_cost_usd: the cost cap is unchecked")
     elif max_cost_usd is not None and (cost > max_cost_usd or subtype == "error_max_budget_usd"):
         spent.append(f"cost cap exceeded (${cost:.2f} > ${max_cost_usd:g})")
-    if isinstance(turns, bool) or not isinstance(turns, int):
-        problems.append("claude reported no num_turns: the turn cap is unchecked")
-    elif max_turns is not None and turns > max_turns:
-        spent.append(f"turn cap exceeded ({turns} > {max_turns})")
     return [*problems, *spent] if budget is None else problems
 
 
@@ -1925,6 +2042,117 @@ def boot_turn(
         yield
 
 
+@dataclass
+class HeldStack:
+    """The QA stack of one lane, booted once and walked by one pass or more (see `hold_stack`).
+
+    `problem` says why the stack could not be held (no login, secrets, lane or boot turn): every
+    pass then records it as its own problem. `started` is when the stack's clock began.
+    """
+
+    box: Sandbox
+    log: Path
+    started: float
+    claude: Path | None = None
+    tools: settings.Tools | None = None
+    running: stack.Stack | None = None
+    twin: twins.TwinRun | None = None
+    endpoint: twins.Endpoint | None = None
+    problem: str = ""
+
+
+def _prepare(held: HeldStack, agent_minutes: int) -> None:
+    """Loads the tools and renews the login for the stack's boot and `agent_minutes` of agents;
+    the stack's clock starts once the login is renewed."""
+    held.tools = settings.load()
+    held.claude = jail.claude_binary()
+    needed = BOOT_SECONDS + agent_minutes * 60 + jail.LOGIN_MARGIN_SECONDS
+    jail.ensure_login(held.claude, base_env(), needed)
+    held.started = time.monotonic()
+
+
+def _boot(held: HeldStack, cfg: Config, secrets: dict[str, str]) -> bool:
+    """Starts the stack of `held` and waits for it; returns whether it got ready."""
+    assert cfg.qa is not None
+    box = held.box
+    held.running = stack.start(
+        fill(cfg.qa.boot, box.values),
+        cwd=box.src,
+        env={**box.env, **secrets},
+        log=held.log,
+        wrap=lambda argv: box.wrap("qa_stack", argv),
+    )
+    return stack.wait_ready(
+        held.running, fill(cfg.qa.ready_url, box.values), BOOT_SECONDS, cfg.qa.ready_marker
+    )
+
+
+@contextmanager
+def hold_stack(
+    box: Sandbox,
+    cfg: Config,
+    agent_minutes: int,
+    stage_seconds: float,
+    reboot: Callable[[], None] | None = None,
+    lane_up: bool = False,
+) -> Iterator[HeldStack]:
+    """Boots the QA stack of lane `box` once and holds it for every pass walked inside the block;
+    stops it, and the twins' endpoint, on the way out.
+
+    The login is renewed for the boot and `agent_minutes` of agents (the first pass; each later
+    pass renews it for itself, see `run_pass`). The boot waits for the machine-wide boot turn at
+    most what `stage_seconds` leaves after the boot itself. Given `reboot`, a stack that does not
+    get ready is stopped, `reboot` is called (it grows the caller's deadline) and the stack boots
+    once more within the same turn. A lane already set up by an earlier stack of the same box
+    (`lane_up`) is not set up again. A setup that cannot run yields a stack with its `problem`
+    (see HeldStack); a stack that does not get ready raises StackFailure.
+    """
+    assert cfg.qa is not None
+    held = HeldStack(box, paths.logs_dir(box.run_id) / "qa-stack.log", time.monotonic())
+    try:
+        try:
+            _prepare(held, agent_minutes)
+            secrets = read_secrets(cfg.qa.secrets_env_file, cfg.qa.secrets_keys)
+            try:
+                if not lane_up:
+                    setup_log = held.log.parent / "setup-qa.log"
+                    sandbox.start_lane(box, cfg, setup_log, cfg.timeouts["setup"] * 60)
+            except SystemExit as exc:
+                raise QaFailure(str(exc)) from exc
+            boot_wait = stage_seconds - BOOT_SECONDS - (time.monotonic() - held.started)
+            failed: list[str] = []
+            with boot_turn(box.run_id, boot_wait):
+                ready = _boot(held, cfg, secrets)
+                if not ready and reboot is not None:
+                    assert held.running is not None
+                    failed.append(held.running.died() or "still booting")
+                    held.running.stop()
+                    reboot()
+                    ready = _boot(held, cfg, secrets)
+        except (QaFailure, jail.JailError, settings.SettingsError) as exc:
+            held.problem = str(exc)
+        else:
+            if not ready:
+                assert held.running is not None
+                why = "; then ".join([*failed, held.running.died() or "still booting"])
+                boots = f" on {len(failed) + 1} boots" if failed else ""
+                raise proc.StackFailure(
+                    f"stack not ready after {BOOT_SECONDS // 60} min or it exited{boots} "
+                    f"({why}); see {held.log}"
+                )
+            held.twin = twins.discover(base_env().get("TMPDIR"), box.repo, box.values["backend_port"])
+            if held.twin is not None:
+                hidden = redact.run_secrets(cfg)
+                held.endpoint = twins.Endpoint(held.twin, box.src, box.env, hidden)
+                held.endpoint.start()
+        yield held
+    finally:
+        if held.running is not None:
+            held.running.stop()
+        if held.endpoint is not None:
+            held.endpoint.stop()
+
+
 def run_qa(box: Sandbox, cfg: Config, request: Request) -> QaOutcome:
     """Boots the stack, runs the confined QA agent, applies the log oracles, writes the findings.
 
@@ -1932,16 +2160,39 @@ def run_qa(box: Sandbox, cfg: Config, request: Request) -> QaOutcome:
     AccountFailure when the Claude account cannot run the agent: neither is a verdict on the code.
     """
     assert cfg.qa is not None
+    minutes = cfg.qa_scaled(request.qa_scale).time_limit_minutes
+    stage_seconds = cfg.stage_minutes("qa", request.qa_scale) * 60
+    with hold_stack(box, cfg, minutes, stage_seconds) as held:
+        return run_pass(held, cfg, request, held.started)
+
+
+def run_pass(
+    held: HeldStack, cfg: Config, request: Request, started: float | None = None
+) -> QaOutcome:
+    """Walks the QA of run `request` on the held stack: runs the confined QA agent, applies the
+    log oracles to the stack's log while it walked, writes the run's findings and flows.
+
+    Everything is the run's own (charter, agent, evidence, findings, qa.json), keyed by
+    `request.id`; the stack, its ports, scopes and log are the lane's. A run other than the
+    lane's gets the part of the stack log written while it walked as its own qa-stack.log, and
+    renews the login for its own agents first: one login cannot cover every pass of a release.
+    The agent's time counts from `started`, else from the end of that renewal. Raises
+    StackFailure when the stack died or the agent left no result, and AccountFailure when the
+    Claude account cannot run the agent.
+    """
+    assert cfg.qa is not None
+    box = held.box
+    run_id = request.id
     qa = cfg.qa_scaled(request.qa_scale)
-    started = time.monotonic()
-    qa_dir = paths.qa_dir(box.run_id)
-    evidence = paths.evidence_dir(box.run_id)
-    home = paths.qa_home(box.run_id)
-    logs = paths.logs_dir(box.run_id)
+    qa_dir = paths.qa_dir(run_id)
+    evidence = paths.evidence_dir(run_id)
+    home = paths.qa_home(run_id)
+    logs = paths.logs_dir(run_id)
     qa_dir.mkdir(exist_ok=True)
     out_dir = qa_dir / "out"
     out_dir.mkdir(exist_ok=True)
     evidence.mkdir(exist_ok=True)
+    link_evidence(qa_dir, evidence)
     previous = previous_state(request)
     carried = {m.finding.id for m in previous if m.state in ("open", "acknowledged")}
     hidden = redact.run_secrets(cfg)
@@ -1959,56 +2210,32 @@ def run_qa(box: Sandbox, cfg: Config, request: Request) -> QaOutcome:
     parsed: AgentFindings | None = None
     parse_error = ""
     try:
-        tools = settings.load()
-        claude = jail.claude_binary()
-        needed = BOOT_SECONDS + qa.time_limit_minutes * 60 + jail.LOGIN_MARGIN_SECONDS
-        jail.ensure_login(claude, base_env(), needed)
-        started = time.monotonic()
         try:
-            secrets = read_secrets(qa.secrets_env_file, qa.secrets_keys)
-            charter = build_charter(box, request, cfg, previous)
+            if held.problem:
+                raise QaFailure(held.problem)
+            assert held.claude is not None and held.tools is not None
+            assert held.running is not None
+            claude, tools, running, stack_log = held.claude, held.tools, held.running, held.log
+            if run_id != box.run_id:
+                needed = qa.time_limit_minutes * 60 + jail.LOGIN_MARGIN_SECONDS
+                jail.ensure_login(claude, base_env(), needed)
+            if started is None:
+                started = time.monotonic()
+            charter = build_charter(box, request, cfg, previous, held.twin)
             atomic_write(qa_dir / "charter.md", charter.text)
             origins = allowed_origins(qa, box.values)
             mcp = mcp_config(evidence, tools.npx, origins)
             atomic_write(qa_dir / "mcp.json", json.dumps(mcp, indent=2) + "\n")
-            stack_log = logs / "qa-stack.log"
+            window_start = stack_log.stat().st_size
             try:
-                sandbox.start_lane(box, cfg, logs / "setup-qa.log", cfg.timeouts["setup"] * 60)
-            except SystemExit as exc:
-                raise QaFailure(str(exc)) from exc
-            endpoint: twins.Endpoint | None = None
-            running: stack.Stack | None = None
-            stage_seconds = cfg.stage_minutes("qa", request.qa_scale) * 60
-            try:
-                boot_wait = stage_seconds - BOOT_SECONDS - (time.monotonic() - started)
-                with boot_turn(box.run_id, boot_wait):
-                    running = stack.start(
-                        fill(qa.boot, box.values),
-                        cwd=box.src,
-                        env={**box.env, **secrets},
-                        log=stack_log,
-                        wrap=lambda argv: box.wrap("qa_stack", argv),
-                    )
-                    ready = stack.wait_ready(
-                        running, fill(qa.ready_url, box.values), BOOT_SECONDS, qa.ready_marker
-                    )
-                if not ready:
-                    raise proc.StackFailure(
-                        f"stack not ready after {BOOT_SECONDS // 60} min or it exited "
-                        f"({running.died() or 'still booting'}); see {stack_log}"
-                    )
-                window_start = stack_log.stat().st_size
-                twin = twins.discover(base_env().get("TMPDIR"), box.values["backend_port"])
                 allowed_tools = ALLOWED_TOOLS
-                if twin is not None:
-                    endpoint = twins.Endpoint(twin, box.src, box.env, hidden)
-                    endpoint.start()
-                    mcp["mcpServers"][twins.SERVER] = twins.mcp_entry(endpoint)
+                if held.twin is not None and held.endpoint is not None:
+                    twin = held.twin
+                    mcp["mcpServers"][twins.SERVER] = twins.mcp_entry(held.endpoint)
                     mcp["mcpServers"]["playwright"]["args"][-1] = ";".join(
                         (*origins, *twin.browser_origins)
                     )
                     atomic_write(qa_dir / "mcp.json", json.dumps(mcp, indent=2) + "\n")
-                    atomic_write(qa_dir / "charter.md", charter.text + twins.charter_section(twin))
                     allowed_tools = f"{ALLOWED_TOOLS},{twins.ALLOWED_TOOL}"
                 allowed = allowed_tools
                 plan = assignments(
@@ -2087,7 +2314,7 @@ def run_qa(box: Sandbox, cfg: Config, request: Request) -> QaOutcome:
                             out=_out,
                             err=logs / "qa-agent.log",
                             timeout=seconds,
-                            ledger=paths.usage_file(box.run_id, "qa"),
+                            ledger=paths.usage_file(run_id, "qa"),
                         )
 
                     clock = keep_clock(qa_dir / CLOCK_FILE, deadline)
@@ -2161,7 +2388,7 @@ def run_qa(box: Sandbox, cfg: Config, request: Request) -> QaOutcome:
                         tools=tools,
                         logs=logs,
                         max_cost_usd=qa.max_cost_usd,
-                        ledger=paths.usage_file(box.run_id, "qa"),
+                        ledger=paths.usage_file(run_id, "qa"),
                     )
 
                 try:
@@ -2177,10 +2404,11 @@ def run_qa(box: Sandbox, cfg: Config, request: Request) -> QaOutcome:
                 hits = scan_log(window.decode("utf-8", errors="replace"))
                 log_scanned = True
             finally:
-                if running is not None:
-                    running.stop()
-                if endpoint is not None:
-                    endpoint.stop()
+                if run_id != box.run_id:
+                    atomic_write(
+                        logs / "qa-stack.log",
+                        stack_log.read_bytes()[window_start:].decode("utf-8", errors="replace"),
+                    )
         finally:
             jail.discard_home(home)
         result = read_result(logs / "qa-claude-output.json")
@@ -2250,9 +2478,9 @@ def run_qa(box: Sandbox, cfg: Config, request: Request) -> QaOutcome:
         notes.append(f"{len(hits) - MAX_LOG_FINDINGS} more log problem(s) not recorded")
     final = [redact.finding(item, hidden, False) for item in final]
     if final:
-        save_findings(box.run_id, final)
+        save_findings(run_id, final)
     if parsed:
-        _write_flows(box.run_id, parsed.walked, agent_seconds, limit, early)
+        _write_flows(run_id, parsed.walked, agent_seconds, limit, early)
     cost = cost_of(result)
     turns = turns_of(result)
     p0 = sum(1 for f in final if f.status == "open" and f.severity == "P0" and not f.dismissed)

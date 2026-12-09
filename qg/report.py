@@ -9,7 +9,19 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from qg import acs, checkers, config, cycles, nightly, paths, phase_scope, queue, redact, release
+from qg import (
+    acs,
+    checkers,
+    config,
+    cycles,
+    loop_context,
+    nightly,
+    paths,
+    phase_scope,
+    queue,
+    redact,
+    release,
+)
 from qg.config import Policy
 from qg.proc import KILL_CODES
 from qg.queue import Request, RunState, StageState
@@ -416,9 +428,13 @@ def reuse_problems(state: RunState) -> list[str]:
 
 
 def phase_problems(kid: RunState) -> list[str]:
-    """Returns why a phase run's provenance fails: untrusted, or reused stages that do not stand."""
+    """Returns why a phase run's provenance fails: untrusted, or reused stages that do not stand;
+    the stages grafted from its own release are the release's to judge."""
     found = [] if trusted(kid) else ["not a trusted run"]
-    return [*found, *reuse_problems(kid)]
+    for name, held in kid.stages.items():
+        if held.reused_from and held.reused_from != kid.release:
+            found += _reuse_problem(kid, name, held.reused_from)
+    return found
 
 
 def judge(state: RunState, policy: Policy, findings: list[Located]) -> list[str]:
@@ -477,7 +493,7 @@ def tree_runs(repo: str, tree: str) -> list[RunState]:
         for run in queue.list_runs()
         if run.repo == repo
         and run.tree == tree
-        and run.mode != "nightly"
+        and run.mode not in queue.ON_DEMAND
         and trusted(run)
         and run.status in queue.FINISHED
     ]
@@ -574,8 +590,9 @@ def verdict_of(state: RunState, request: Request) -> tuple[str, list[str]]:
     if state.status not in ("passed", "failed"):
         return NOT_READY, [f"run {state.status}" + (f": {state.error}" if state.error else "")]
     policy = config.stored_policy(request.config, state.env, f"request of run {state.id}")
-    if state.mode == "nightly":
-        policy = Policy(tuple(state.stage_set), policy.max_p0, policy.p1_acknowledged)
+    if state.mode in queue.ON_DEMAND:
+        suite = tuple(name for name in state.stage_set if name != "simplify")
+        policy = Policy(suite, policy.max_p0, policy.p1_acknowledged)
     elif qa_left_out(state, policy):
         kept = tuple(name for name in policy.stages if name != "qa")
         policy = Policy(kept, policy.max_p0, policy.p1_acknowledged)
@@ -623,18 +640,79 @@ def deploy_notes(run: RunState) -> tuple[list[str], list[str]]:
     findings of its tree (acknowledged P1s included), and its warnings; a release counts its
     phase runs too. Each finding reads `P2 F-003 title`."""
     runs = [run, *release.children(run.id)] if run.mode == "release" else [run]
-    live: dict[tuple[str, str], Located] = {}
-    for each in runs:
-        for item in _live(tree_findings(each)):
-            live[(item.cycle, item.finding.id)] = item
-    ordered = sorted((i.finding for i in live.values()), key=lambda f: (f.severity, f.id))
+    ordered = sorted((i.finding for i in _live_over(runs)), key=lambda f: (f.severity, f.id))
     return [note_of(f) for f in ordered], [w for each in runs for w in warnings_of(each)]
+
+
+def _live_over(runs: list[RunState]) -> list[Located]:
+    """Returns the open, undismissed findings of the trees of `runs`, `runs` included, one record
+    per cycle and id, the newest deciding (see `_live`)."""
+    known: dict[str, RunState] = {}
+    for repo, tree in {(each.repo, each.tree) for each in runs}:
+        known.update({r.id: r for r in tree_runs(repo, tree)})
+    known.update({each.id: each for each in runs})
+    return _live(located(list(known.values())))
+
+
+@dataclass(frozen=True)
+class PhaseFindings:
+    """A phase run of a release with the open findings of its phase it answers for, each with
+    the run whose record decides it."""
+
+    label: str
+    run: RunState
+    findings: list[Located]
+
+    def counts(self) -> dict[str, int]:
+        """Returns the number of findings per severity, every severity named."""
+        return {s: sum(1 for i in self.findings if i.finding.severity == s) for s in SEVERITIES}
+
+
+def phase_findings(state: RunState) -> list[PhaseFindings]:
+    """Returns each phase run of a release, oldest first, with the open, undismissed findings of
+    its cycle, by severity and id; a finding goes to the phase run whose record decides it, or to
+    the newest phase run of its cycle when that record is another run's."""
+    kids = release.children(state.id)
+    newest = {kid.cycle: kid.id for kid in kids}
+    ids = {kid.id for kid in kids}
+    held: dict[str, list[Located]] = {kid.id: [] for kid in kids}
+    for item in _live_over(kids):
+        if item.cycle in newest:
+            owner = item.run_id if item.run_id in ids else newest[item.cycle]
+            held[owner].append(item)
+    return [
+        PhaseFindings(
+            release.phase_label(kid),
+            kid,
+            sorted(held[kid.id], key=lambda i: (i.finding.severity, i.finding.id)),
+        )
+        for kid in kids
+    ]
+
+
+def phase_findings_lines(phases: list[PhaseFindings]) -> list[str]:
+    """Returns the report lines listing every open finding of a release's phases, one row each:
+    phase, the run holding its deciding record, finding id, severity and title."""
+    lines = ["", "## Findings by phase", ""]
+    rows = [
+        f"| {p.label} | {i.run_id} | {i.finding.id} | {i.finding.severity} | "
+        f"{_cell(i.finding.title)}{acked(i.finding)} |"
+        for p in phases
+        for i in p.findings
+    ]
+    if not rows:
+        return [*lines, "No open findings in its phases."]
+    return [*lines, "| phase | run | finding | severity | title |", "|---|---|---|---|---|", *rows]
 
 
 def note_of(finding: Finding) -> str:
     """Returns how a deploy record names a finding it let through: `P2 F-003 title`."""
-    acknowledged = " (acknowledged)" if finding.acknowledged is not None else ""
-    return f"{finding.severity} {finding.id} {finding.title}{acknowledged}"
+    return f"{finding.severity} {finding.id} {finding.title}{acked(finding)}"
+
+
+def acked(finding: Finding) -> str:
+    """Returns ` (acknowledged)` for a finding the operator acknowledged, else nothing."""
+    return " (acknowledged)" if finding.acknowledged is not None else ""
 
 
 def best_run(
@@ -818,9 +896,15 @@ def _audited(state: RunState) -> list[str]:
 
 
 def _markdown(
-    state: RunState, verdict: str, reasons: list[str], warnings: list[str], findings: list[Finding]
+    state: RunState,
+    verdict: str,
+    reasons: list[str],
+    warnings: list[str],
+    findings: list[Finding],
+    phases: list[PhaseFindings],
+    context: list[loop_context.Failing],
 ) -> str:
-    """Builds report.md."""
+    """Builds report.md; `phases` are a release's phase runs with their open findings."""
     name = Path(state.repo).name
     lines = [f"# {verdict}: {name} {state.branch} @ {state.sha[:8]}", ""]
     if state.mode == "nightly":
@@ -866,7 +950,8 @@ def _markdown(
     if warnings:
         lines += ["", "## Warnings", ""] + [f"- {warning}" for warning in warnings]
     if state.mode == "release":
-        lines += release.phases_table(state, display_verdict)
+        counted = {p.run.id: p.counts() for p in phases}
+        lines += release.phases_table(state, display_verdict, lambda kid: counted[kid.id])
     lines += ["", "## Stages", "", "| stage | status | duration | summary |", "|---|---|---|---|"]
     for stage_name, stage in release.effective_stages(state).items():
         seconds = human(elapsed(stage.started, stage.ended))
@@ -879,13 +964,16 @@ def _markdown(
         for stage_name, stage in failing:
             shown = release.owner_lines(stage)
             lines += ["", f"### {stage_name}", ""] + [f"- {_cell(line)}" for line in shown]
+    lines += loop_context.markdown(context)
     lines += _simplified(state)
     rejected = paths.simplify_dir(state.id) / "rejected.diff"
     if rejected.is_file():
         lines += ["", "## What S0 simplify tried and was refused", ""]
         lines += ["~~~~diff", rejected.read_text().rstrip(), "~~~~"]
     lines += ["", "## Findings", ""]
-    if not findings:
+    if not findings and state.mode == "release":
+        lines.append("The release run holds no findings of its own: see Findings by phase.")
+    elif not findings:
         lines.append("No findings recorded.")
     else:
         lines += [FINDINGS_RULE.format(run=state.id), ""]
@@ -899,6 +987,8 @@ def _markdown(
                     lines.append(f"  - {note}")
                 lines += [f"  - {note}" for note in probe_notes(f)]
             lines.append("")
+    if state.mode == "release":
+        lines += phase_findings_lines(phases)
     lines += spec_review_lines(state.id)
     lines += ["", "## Files", "", f"- state: {paths.state_file(state.id)}"]
     lines.append(f"- report: {paths.report_json(state.id)}")
@@ -916,6 +1006,8 @@ def write(state: RunState, request: Request) -> str:
     verdict, reasons = verdict_of(state, request)
     warnings = warnings_of(state)
     findings = load_findings(state.id)
+    phases = phase_findings(state) if state.mode == "release" else []
+    context = loop_context.load(state.id) or []
     body = {
         "id": state.id,
         "repo": state.repo,
@@ -944,11 +1036,21 @@ def write(state: RunState, request: Request) -> str:
         "error": state.error,
         "stages": {name: asdict(stage) for name, stage in release.effective_stages(state).items()},
         "findings": [asdict(f) for f in findings],
+        "phases": [
+            {
+                "phase": p.label,
+                "run": p.run.id,
+                "counts": p.counts(),
+                "findings": [{"run": i.run_id, "finding": asdict(i.finding)} for i in p.findings],
+            }
+            for p in phases
+        ],
+        "failing": [asdict(item) for item in context],
     }
     secrets = redact.run_secrets(config.parse(request.config, f"request of run {state.id}"))
     safe = redact.scrub_tree(body, secrets)
     atomic_write(paths.report_json(state.id), json.dumps(safe, indent=2) + "\n")
-    markdown = _markdown(state, verdict, reasons, warnings, findings)
+    markdown = _markdown(state, verdict, reasons, warnings, findings, phases, context)
     atomic_write(paths.report_md(state.id), redact.clean(markdown, secrets))
     return verdict
 

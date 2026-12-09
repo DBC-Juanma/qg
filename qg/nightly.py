@@ -67,9 +67,10 @@ def stage_log(run_id: str, name: str) -> Path:
 
 
 def stage_reason(state: RunState, name: str, stage: StageState) -> str:
-    """Returns why a stage ended as it did in one short line; the audit's deferrals included."""
+    """Returns why a stage ended as it did in one short line; the audit's deferrals included
+    unless the whole simplify was deferred, whose summary names them."""
     said = short(stage.summary) or stage.status
-    audit = _audit(state.id) if name == "simplify" else None
+    audit = _audit(state.id) if name == "simplify" and stage.status != "skipped" else None
     if audit is not None and audit.get("deferred"):
         said += f" ({audit['deferred']} audit part(s) deferred to the next night: time limit)"
     return said
@@ -84,9 +85,10 @@ def _cost(state: RunState, name: str, stage: StageState) -> float | None:
 
 
 def stopped_at(state: RunState) -> tuple[str, str]:
-    """Returns the stage that ended a run that did not pass and why; `run` when no stage did."""
+    """Returns the suite stage that ended a run that did not pass and why; `run` when no stage
+    did. Simplify never stops the suite: `simplified` reports it."""
     for name, stage in state.stages.items():
-        if stage.status in STOPPED:
+        if stage.status in STOPPED and name != "simplify":
             return name, stage_reason(state, name, stage)
     return "run", short(state.error or state.status)
 
@@ -108,6 +110,14 @@ def _top(state: RunState, findings: list[Graded]) -> list[str]:
     items += [(_severity(item), item) for item in _queued(_audit(state.id))]
     ranked = sorted(items, key=lambda pair: SEVERITIES.index(pair[0]))
     return [f"- {level}: {text}" for level, text in ranked[:TOP_FINDINGS]]
+
+
+def simplified(state: RunState) -> str:
+    """Returns how the nightly's simplify ended and why, `not run` when the run had none."""
+    stage = state.stages.get("simplify")
+    if stage is None:
+        return "not run"
+    return f"{stage.status}: {stage_reason(state, 'simplify', stage)}"
 
 
 def changed(state: RunState) -> str:
@@ -142,6 +152,13 @@ def _unread_count(state: RunState) -> str:
     return f"; {left} audit part(s) unread" if left else ""
 
 
+def _simplify_note(state: RunState) -> str:
+    """Returns the alert's note on a simplify that did not pass, empty when it passed or never
+    ran."""
+    stage = state.stages.get("simplify")
+    return "" if stage is None or stage.status == "passed" else f"; simplify {simplified(state)}"
+
+
 def digest(state: RunState, verdict: str, findings: list[Graded]) -> list[str]:
     """Returns report.md's opening section on a nightly run: when, what range, each stage, what
     it found and what it changed."""
@@ -160,7 +177,11 @@ def digest(state: RunState, verdict: str, findings: list[Graded]) -> list[str]:
         name, why = stopped_at(state)
         log = stage_log(state.id, name) if name in state.stages else paths.run_dir(state.id)
         lines.append(f"- stopped at: {name}: {why}; log: {log}")
-    lines += [f"- found: {_counts(state, findings)}", f"- changed: {changed(state)}"]
+    lines += [
+        f"- simplify: {simplified(state)}",
+        f"- found: {_counts(state, findings)}",
+        f"- changed: {changed(state)}",
+    ]
     lines += unread(state) + [""]
     lines += ["| stage | status | duration | cost | turns | reason | log |"]
     lines += ["|---|---|---|---|---|---|---|"]
@@ -209,31 +230,35 @@ def notification(summary: str, body: str, urgency: int, timeout_ms: int) -> list
     ]
 
 
-def alert(state: RunState, findings: list[Graded]) -> list[str]:
-    """Returns the desktop notification of a finished nightly run: critical and sticky unless it
-    passed, low with the server's default timeout when it did."""
+def alert(state: RunState, findings: list[Graded], verdict: str, tasks: Path) -> list[str]:
+    """Returns the desktop notification of a finished nightly run, its verdict in the title and
+    its task list's path last: critical and sticky unless it passed, low with the server's
+    default timeout when it did."""
     project = Path(state.repo).name
-    report = paths.report_md(state.id)
+    title = f"qg nightly {project}: {state.status}, {verdict}"
     if state.status == "passed":
         ran = human(elapsed(state.started, state.ended))
         body = (
             f"ran {ran}; found {_counts(state, findings)}; changed {changed(state)}"
-            f"{_unread_count(state)} — {report}"
+            f"{_unread_count(state)}{_simplify_note(state)} — {tasks}"
         )
-        return notification(f"qg nightly {project}: passed", body, LOW, DEFAULT_TIMEOUT)
+        return notification(title, body, LOW, DEFAULT_TIMEOUT)
     name, why = stopped_at(state)
-    title = f"qg nightly {project}: {state.status}"
-    body = f"{name}: {why}{_unread_count(state)} — {report}"
+    body = f"{name}: {why}{_unread_count(state)}{_simplify_note(state)} — {tasks}"
     return notification(title, body, CRITICAL, STICKY)
 
 
-def notify(state: RunState, findings: list[Graded]) -> None:
-    """Raises the desktop alert of a finished nightly run; a missing or failing gdbus is a
-    warning in the run's log, never a failure of the run."""
-    command = alert(state, findings)
+def notify(state: RunState, findings: list[Graded], verdict: str, tasks: Path) -> None:
+    """Raises the desktop alert of a finished nightly run."""
+    raise_alert(alert(state, findings, verdict, tasks), state.id)
+
+
+def raise_alert(command: list[str], run_id: str) -> None:
+    """Runs the desktop alert `command` of run `run_id`; a missing or failing gdbus is a warning
+    in the run's log, never a failure of the run."""
     if shutil.which(command[0]) is None:
         print(
-            f"qg: warning: {command[0]} not found, no desktop alert for {state.id}", file=sys.stderr
+            f"qg: warning: {command[0]} not found, no desktop alert for {run_id}", file=sys.stderr
         )
         return
     try:

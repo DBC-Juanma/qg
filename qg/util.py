@@ -2,9 +2,12 @@
 
 import os
 import re
+import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import NoReturn
+
+IMAGE_TOOLS = ("ffmpeg", "magick", "convert")
 
 
 def die(message: str) -> NoReturn:
@@ -71,3 +74,8 @@ def read_tail(path: Path, start: int = 0, limit: int = 1 << 20) -> str:
     with path.open("rb") as handle:
         handle.seek(begin)
         return handle.read().decode("utf-8", errors="replace")
+
+
+def image_tool() -> str | None:
+    """Returns the first of ffmpeg, magick, convert found on PATH, None when there is none."""
+    return next((name for name in IMAGE_TOOLS if shutil.which(name)), None)
