@@ -32,6 +32,7 @@ from qg.verifier import checkout
 PROMPT_FILE = Path(__file__).with_name("review_prompt.md")
 TOOLS = "Read,Glob,Grep"
 REVIEW_MINUTES = 60
+REVIEW_LEAST_MINUTES = 15
 REVIEWED_KINDS = ("correctness", "simplify", "rules")
 SUGGESTIONS = ("simplify", "rules")
 DECLARED = "declared"
@@ -337,21 +338,21 @@ def _ask(
 ) -> tuple[dict[str, Any], float | None]:
     """Runs the confined reviewer: read and search tools only, `inside` its read-only working
     directory, `src` the read-only checkout. Returns its structured answer and cost; exits when
-    it could not start, ended badly or left no answer."""
+    it could not start, ended badly or left no answer. The reviewer gets REVIEW_MINUTES, or the
+    time the live login covers when that is shorter and at least REVIEW_LEAST_MINUTES."""
     work = inside.parent
     claude = jail.claude_binary()
     home = work / "home"
     out, err = work / "output.json", work / "agent.log"
-    budget = REVIEW_MINUTES * 60.0
 
     def renew(seconds: float) -> None:
         """Renews the live login outside the jail until it covers `seconds`."""
         jail.ensure_login(claude, base_env(), seconds)
 
     try:
-        valid_for = budget + jail.LOGIN_MARGIN_SECONDS
-        renew(valid_for)
-        jail.prepare_home(home, valid_for)
+        renew(REVIEW_LEAST_MINUTES * 60.0 + jail.LOGIN_MARGIN_SECONDS)
+        budget = min(REVIEW_MINUTES * 60.0, jail.login_left() - jail.LOGIN_MARGIN_SECONDS)
+        jail.prepare_home(home, budget + jail.REFRESH_WINDOW_SECONDS)
         paths.NPM.mkdir(parents=True, exist_ok=True)
         inner = [
             *agents.claude_command(claude, prompt, None, None, src, TOOLS),

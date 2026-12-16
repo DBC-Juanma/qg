@@ -218,6 +218,11 @@ def ensure_login(
             sleep(RENEW_POLL_SECONDS)
 
 
+def login_left() -> float:
+    """Returns the seconds the live login stays valid."""
+    return float(_read_login()["expiresAt"]) / 1000 - time.time()
+
+
 def prepare_home(home: Path, valid_for: float) -> None:
     """Creates the agent's fresh HOME: only the Claude login, mode 0600, and the npm mount point.
 

@@ -488,8 +488,10 @@ def verify_run(run_id: str, src: Path, plan: str, wrap: Wrap) -> str:
 
 @contextmanager
 def checkout(repo: str, sha: str, target: Path) -> Iterator[Path]:
-    """Yields a detached worktree of `sha` at `target`, removed again afterwards."""
+    """Yields a detached worktree of `sha` at `target`, removed again afterwards. What a killed
+    run left there goes first: the folder and its entry in the repository, locked or not."""
     shutil.rmtree(target, ignore_errors=True)
+    git.remove_worktree_entry(repo, str(target))
     git.out(repo, "worktree", "add", "--detach", str(target), sha)
     try:
         yield target
