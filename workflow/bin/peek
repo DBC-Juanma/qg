@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Search several patterns with context and print several file ranges in ONE call.
+
+Usage:
+  peek [-C N] [-m MAX] [-e] PATTERN... -- PATH...   hits per pattern under PATH (file or dir), N context lines (5), at most MAX hits per pattern (20); -e = regex
+  peek FILE:START-END [FILE:START-END ...]          those line ranges
+Both forms mix: after `--`, an existing FILE:START-END is a range. Output is capped at 800 lines.
+"""
+
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+MAX_OUTPUT_LINES = 800
+RANGE = re.compile(r"(.+):(\d+)-(\d+)")
+USAGE = __doc__
+
+
+def fail(message: str) -> None:
+    """Print an error to stderr and exit 2."""
+    print(f"peek: {message}", file=sys.stderr)
+    sys.exit(2)
+
+
+def parse(argv: list[str]) -> tuple[int, int, bool, list[str], list[str]]:
+    """Split argv into context, max hits, regex flag, patterns and targets."""
+    context, max_hits, regex = 5, 20, False
+    patterns: list[str] = []
+    index = 0
+    while index < len(argv) and argv[index] != "--":
+        arg = argv[index]
+        if arg in {"-C", "-m"}:
+            if index + 1 >= len(argv) or not argv[index + 1].isdigit():
+                fail(f"{arg} needs a number")
+            if arg == "-C":
+                context = int(argv[index + 1])
+            else:
+                max_hits = int(argv[index + 1])
+            index += 2
+            continue
+        if arg == "-e":
+            regex = True
+        else:
+            patterns.append(arg)
+        index += 1
+    targets = argv[index + 1 :] if index < len(argv) else []
+    if index >= len(argv):
+        targets, patterns = patterns, []
+    if not targets:
+        fail("at least one PATH after `--` (or FILE:START-END) is required\n" + USAGE)
+    return context, max_hits, regex, patterns, targets
+
+
+def split_targets(targets: list[str], has_patterns: bool) -> tuple[list[str], list[tuple[str, int, int]]]:
+    """Separate search paths from FILE:START-END ranges; missing paths are an error."""
+    paths, ranges = [], []
+    for target in targets:
+        match = RANGE.fullmatch(target)
+        if match and Path(match.group(1)).is_file():
+            ranges.append((match.group(1), int(match.group(2)), int(match.group(3))))
+        elif not has_patterns:
+            fail(f"not an existing FILE:START-END range: {target}")
+        elif not Path(target).exists():
+            fail(f"no such path: {target}")
+        else:
+            paths.append(target)
+    return paths, ranges
+
+
+def find_hits(pattern: str, regex: bool, paths: list[str]) -> list[tuple[str, int]]:
+    """All (file, line) matches of one pattern under the paths, in the search tool's order."""
+    if shutil.which("rg"):
+        command = ["rg", "-H", "-n", "--no-heading", "--null", *([] if regex else ["-F"]), "-e", pattern, "--", *paths]
+    else:
+        command = ["grep", "-rnHIZ", "--exclude-dir=.git", "-E" if regex else "-F", "-e", pattern, "--", *paths]
+    result = subprocess.run(command, capture_output=True, text=True, errors="replace")
+    if result.returncode > 1:
+        fail(result.stderr.strip() or "search failed")
+    hits = []
+    for line in result.stdout.splitlines():
+        name, _, rest = line.partition("\0")
+        number = rest.split(":", 1)[0]
+        if number.isdigit():
+            hits.append((name, int(number)))
+    return hits
+
+
+def render_pattern(pattern: str, hits: list[tuple[str, int]], context: int, max_hits: int) -> list[str]:
+    """Output lines for one pattern: hits grouped by file, overlapping ranges merged."""
+    shown = hits[:max_hits]
+    out = [f"## {pattern!r}: {len(hits)} hit(s)" + (f", showing {len(shown)}, {len(hits) - len(shown)} left out" if len(hits) > len(shown) else "")]
+    by_file: dict[str, list[int]] = {}
+    for name, number in shown:
+        by_file.setdefault(name, []).append(number)
+    for name, numbers in by_file.items():
+        text = Path(name).read_text(errors="replace").splitlines()
+        hit_set = set(numbers)
+        merged: list[list[int]] = []
+        for number in sorted(hit_set):
+            start, end = max(1, number - context), min(len(text), number + context)
+            if merged and start <= merged[-1][1] + 1:
+                merged[-1][1] = max(merged[-1][1], end)
+            else:
+                merged.append([start, end])
+        out.append(f"== {name}")
+        for position, (start, end) in enumerate(merged):
+            if position:
+                out.append("--")
+            out.extend(f"{n}{':' if n in hit_set else '-'} {text[n - 1]}" for n in range(start, end + 1))
+    return out
+
+
+def render_range(name: str, start: int, end: int) -> list[str]:
+    """Output lines for one FILE:START-END range."""
+    text = Path(name).read_text(errors="replace").splitlines()
+    return [f"== {name}:{start}-{end}"] + [f"{n}: {text[n - 1]}" for n in range(max(1, start), min(len(text), end) + 1)]
+
+
+def main() -> None:
+    """Run the searches and ranges and print them, capped."""
+    if len(sys.argv) < 2 or sys.argv[1] in {"-h", "--help"}:
+        print(USAGE)
+        sys.exit(0 if len(sys.argv) >= 2 else 2)
+    context, max_hits, regex, patterns, targets = parse(sys.argv[1:])
+    paths, ranges = split_targets(targets, bool(patterns))
+    if patterns and not paths and not ranges:
+        fail("no search path given")
+    out: list[str] = []
+    for pattern in patterns:
+        if paths:
+            out.extend(render_pattern(pattern, find_hits(pattern, regex, paths), context, max_hits))
+    for name, start, end in ranges:
+        out.extend(render_range(name, start, end))
+    if len(out) > MAX_OUTPUT_LINES:
+        cut = len(out) - MAX_OUTPUT_LINES + 1
+        out = out[: MAX_OUTPUT_LINES - 1] + [f"[peek: output cut, {cut} more line(s) not shown; narrow the patterns or ranges]"]
+    print("\n".join(out))
+
+
+if __name__ == "__main__":
+    main()

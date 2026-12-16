@@ -1,0 +1,23 @@
+{
+  "name": "qg",
+  "owner": {
+    "name": "qg"
+  },
+  "plugins": [
+    {
+      "name": "qg",
+      "source": "./workflow",
+      "description": "qg for coding agents: the qg, feature and release skills, the dream skill, the guard that keeps payloads out of the main thread and reserves release work to the release manager, and token audits"
+    },
+    {
+      "name": "qg-lsp",
+      "source": "./workflow/lsp",
+      "description": "Symbol navigation for Python (ty) and TypeScript (native TypeScript 7 server), enabled per repo by a worker profile"
+    },
+    {
+      "name": "qg-orca",
+      "source": "./workflow/orca",
+      "description": "Optional extra for Orca users: opens qg's workers in Orca tabs and passes briefs to sessions in Orca terminals"
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Start ty's language server with third-party types. In: nothing (cwd = the project). Out: execs `ty server`; a worktree without its own .venv uses the main checkout's.
+set -euo pipefail
+if [ ! -d .venv ]; then
+  common=$(git rev-parse --path-format=absolute --git-common-dir)
+  main=${common%/.git}
+  if [ -d "$main/.venv" ]; then
+    export VIRTUAL_ENV="$main/.venv"
+  fi
+fi
+exec ty server

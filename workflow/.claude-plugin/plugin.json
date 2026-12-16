@@ -1,0 +1,5 @@
+{
+  "name": "qg",
+  "version": "0.1.0",
+  "description": "The whole qg flow for Claude Code: the qg skill (which check to run when and how to read its verdict), the feature skill (coordinator and one-shot workers, each change checked with qg lite), the release skill (one RC per release, verified with qg and deployed by the release manager), the dream skill (a weekly pass that keeps docs current with the code and skills shaped by the week's sessions), a guard that keeps large payloads out of the main thread and reserves release work to the release manager, and token audits."
+}

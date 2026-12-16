@@ -1,0 +1,9 @@
+[Unit]
+Description=Run claude-burn every evening
+
+[Timer]
+OnCalendar=*-*-* 23:30
+Persistent=true
+
+[Install]
+WantedBy=timers.target

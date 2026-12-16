@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Operator override for the release seats the qg guard keeps, one per project (the guard denies this to every session).
+
+Usage:
+  qg-release-manager                              show every project's seat and whether its holder still runs
+  qg-release-manager SESSION_ID [--repo PATH]     put that session in the seat of PATH's project (default: the cwd)
+  qg-release-manager --clear [--repo PATH]        empty that seat
+Seats need no command: the first session that does a release action in a project while its seat is free takes it,
+and the seat frees when that session ends. Seats live in QG_STATE_ROOT (~/.local/state/qg)/release-seats.
+"""
+
+import importlib.util
+import re
+import sys
+from pathlib import Path
+
+GUARD_PATH = Path(__file__).resolve().parent.parent / "hooks" / "guard.py"
+
+
+def load_guard():
+    """The qg guard module that sits next to this script, which owns the seat files."""
+    spec = importlib.util.spec_from_file_location("qg_guard", GUARD_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def project(guard, args: list[str]) -> Path:
+    """The canonical project of `--repo PATH` in args, else of the cwd; exits when it is not in a git repository."""
+    path = Path(args[args.index("--repo") + 1] if "--repo" in args else ".").resolve()
+    top = guard.repo_top(path)
+    found = guard.project_of(top) if top is not None else None
+    if found is None:
+        sys.exit(f"{path} is not in a git repository")
+    return found
+
+
+def main(args: list[str]) -> None:
+    """Show, set or clear a project's release seat from the command-line arguments."""
+    guard = load_guard()
+    if not args:
+        seats = sorted(p for p in guard.SEATS_DIR.glob("*") if not p.name.startswith("."))
+        for seat in seats:
+            holder = seat.read_text().strip()
+            print(f"{seat.name}: {holder} ({'running' if guard.session_alive(holder) else 'gone'})")
+        if not seats:
+            print("no seat held")
+        return
+    if len(args) not in (1, 3) or (len(args) == 3 and args[1] != "--repo"):
+        sys.exit(__doc__)
+    target = project(guard, args)
+    if args[0] == "--clear":
+        guard.seat_path(target).unlink(missing_ok=True)
+        print(f"release seat of {target} cleared")
+        return
+    if not re.fullmatch(r"[A-Za-z0-9_-]{8,}", args[0]):
+        sys.exit(__doc__)
+    guard.write_seat(target, args[0])
+    print(f"release seat of {target}: {args[0]}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

@@ -1,0 +1,515 @@
+{
+  "description": "Layered Python backend: components (HTTP API, websocket, CLI) call managers, managers call services, services call repositories, repositories reach the database.",
+  "layers": [
+    "components",
+    "managers",
+    "services",
+    "repositories"
+  ],
+  "detect": {
+    "components": [
+      "api",
+      "routers",
+      "routes",
+      "endpoints",
+      "websockets",
+      "cli"
+    ],
+    "managers": [
+      "managers"
+    ],
+    "services": [
+      "services"
+    ],
+    "repositories": [
+      "repositories",
+      "repos",
+      "dao"
+    ],
+    "tests": [
+      "tests",
+      "test"
+    ]
+  },
+  "forbidden_imports": [
+    {
+      "id": "components-import-services",
+      "from": [
+        "components"
+      ],
+      "to": "services",
+      "message": "components reach a domain through its manager; import the domain's manager instead of the service"
+    },
+    {
+      "id": "components-import-repositories",
+      "from": [
+        "components"
+      ],
+      "to": "repositories",
+      "message": "components reach a domain through its manager; import the domain's manager instead of the repository"
+    },
+    {
+      "id": "services-import-managers",
+      "from": [
+        "services"
+      ],
+      "to": "managers",
+      "message": "services sit below managers; move the call up into the manager instead of importing it here"
+    },
+    {
+      "id": "services-import-components",
+      "from": [
+        "services"
+      ],
+      "to": "components",
+      "message": "services know nothing of their callers; move this into the component or its manager"
+    },
+    {
+      "id": "repositories-import-services",
+      "from": [
+        "repositories"
+      ],
+      "to": "services",
+      "message": "repositories only access data; move the logic into the service that calls the repository"
+    },
+    {
+      "id": "repositories-import-managers",
+      "from": [
+        "repositories"
+      ],
+      "to": "managers",
+      "message": "repositories only access data; move the logic into the manager that calls the service"
+    },
+    {
+      "id": "repositories-import-components",
+      "from": [
+        "repositories"
+      ],
+      "to": "components",
+      "message": "repositories know nothing of their callers; move this into the component"
+    }
+  ],
+  "banned": [
+    {
+      "id": "model-dump",
+      "layers": [
+        "managers",
+        "services"
+      ],
+      "message": "return the Pydantic model; FastAPI serialises it",
+      "pattern-either": [
+        {
+          "pattern": "$X.model_dump(...)"
+        },
+        {
+          "pattern": "$X.dict(...)"
+        }
+      ]
+    },
+    {
+      "id": "swallowed-exception",
+      "layers": [
+        "components",
+        "managers",
+        "services",
+        "repositories"
+      ],
+      "message": "let it raise; no fallbacks",
+      "patterns": [
+        {
+          "pattern-either": [
+            {
+              "pattern": "try:\n  ...\nexcept $T:\n  pass\n"
+            },
+            {
+              "pattern": "try:\n  ...\nexcept $T as $E:\n  pass\n"
+            },
+            {
+              "pattern": "try:\n  ...\nexcept $T:\n  pass\nfinally:\n  ...\n"
+            },
+            {
+              "pattern": "try:\n  ...\nexcept $T as $E:\n  pass\nfinally:\n  ...\n"
+            }
+          ]
+        },
+        {
+          "metavariable-regex": {
+            "metavariable": "$T",
+            "regex": "^(Exception|BaseException)$"
+          }
+        }
+      ]
+    },
+    {
+      "id": "bare-except",
+      "layers": [
+        "components",
+        "managers",
+        "services",
+        "repositories"
+      ],
+      "message": "let it raise; no fallbacks",
+      "pattern": "try:\n  ...\nexcept:\n  ...\n"
+    },
+    {
+      "id": "testclient-in-tests",
+      "layers": [
+        "tests"
+      ],
+      "message": "unit-test with the seam mocked; whole flows go to Playwright",
+      "pattern-either": [
+        {
+          "pattern": "from $M import TestClient"
+        },
+        {
+          "pattern": "import $M.testclient"
+        }
+      ]
+    },
+    {
+      "id": "sqlite-outside-tests",
+      "outside": [
+        "tests"
+      ],
+      "message": "PostgreSQL always",
+      "pattern-either": [
+        {
+          "pattern-regex": "sqlite(\\+\\w+)?://"
+        },
+        {
+          "pattern": "import sqlite3"
+        },
+        {
+          "pattern": "import aiosqlite"
+        },
+        {
+          "pattern": "from sqlite3 import $X"
+        },
+        {
+          "pattern": "from aiosqlite import $X"
+        }
+      ]
+    },
+    {
+      "id": "blocking-call-in-async",
+      "outside": [
+        "tests"
+      ],
+      "message": "this call blocks the event loop; use the async client (httpx.AsyncClient, asyncio.sleep, asyncio.create_subprocess_exec) or move it into asyncio.to_thread",
+      "patterns": [
+        {
+          "pattern-inside": "async def $F(...):\n  ...\n"
+        },
+        {
+          "pattern-not-inside": "async def $F(...):\n  ...\n  def $G(...):\n    ...\n  ...\n"
+        },
+        {
+          "pattern-not-inside": "lambda $...A: $B"
+        },
+        {
+          "pattern-not-inside": "asyncio.to_thread(...)"
+        },
+        {
+          "pattern-not-inside": "$L.run_in_executor(...)"
+        },
+        {
+          "pattern-either": [
+            {
+              "pattern": "time.sleep(...)"
+            },
+            {
+              "pattern": "subprocess.run(...)"
+            },
+            {
+              "pattern": "subprocess.call(...)"
+            },
+            {
+              "pattern": "subprocess.check_call(...)"
+            },
+            {
+              "pattern": "subprocess.check_output(...)"
+            },
+            {
+              "pattern": "urllib.request.urlopen(...)"
+            },
+            {
+              "pattern": "socket.create_connection(...)"
+            },
+            {
+              "pattern": "httpx.Client(...)"
+            },
+            {
+              "patterns": [
+                {
+                  "pattern-either": [
+                    {
+                      "pattern": "httpx.$M(...)"
+                    },
+                    {
+                      "pattern": "requests.$M(...)"
+                    }
+                  ]
+                },
+                {
+                  "metavariable-regex": {
+                    "metavariable": "$M",
+                    "regex": "^(get|post|put|patch|delete|head|options|request|stream|Session)$"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "discarded-task",
+      "outside": [
+        "tests"
+      ],
+      "message": "the event loop keeps only a weak reference to a task, so a discarded one can vanish mid-run; keep it (a set the task removes itself from, a TaskGroup) or await it",
+      "patterns": [
+        {
+          "pattern-either": [
+            {
+              "pattern": "asyncio.create_task(...)"
+            },
+            {
+              "pattern": "asyncio.ensure_future(...)"
+            }
+          ]
+        },
+        {
+          "pattern-not-inside": "$X = $E"
+        },
+        {
+          "pattern-not-inside": "$X: $T = $E"
+        },
+        {
+          "pattern-not-inside": "return $E"
+        },
+        {
+          "pattern-not-inside": "await $E"
+        },
+        {
+          "pattern-not-inside": "yield $E"
+        },
+        {
+          "pattern-not-inside": "$F(..., asyncio.$W(...), ...)"
+        },
+        {
+          "pattern-not-inside": "$F(..., $K=asyncio.$W(...), ...)"
+        },
+        {
+          "pattern-not-inside": "[...]"
+        },
+        {
+          "pattern-not-inside": "lambda $...A: $B"
+        }
+      ]
+    },
+    {
+      "id": "unawaited-coroutine",
+      "outside": [
+        "tests"
+      ],
+      "message": "this coroutine is created and never run; await it",
+      "patterns": [
+        {
+          "pattern-either": [
+            {
+              "pattern": "asyncio.sleep(...)"
+            },
+            {
+              "pattern": "asyncio.gather(...)"
+            },
+            {
+              "pattern": "asyncio.wait_for(...)"
+            },
+            {
+              "pattern": "asyncio.wait(...)"
+            }
+          ]
+        },
+        {
+          "pattern-not-inside": "$X = $E"
+        },
+        {
+          "pattern-not-inside": "$X: $T = $E"
+        },
+        {
+          "pattern-not-inside": "return $E"
+        },
+        {
+          "pattern-not-inside": "await $E"
+        },
+        {
+          "pattern-not-inside": "yield $E"
+        },
+        {
+          "pattern-not-inside": "$F(..., asyncio.$W(...), ...)"
+        },
+        {
+          "pattern-not-inside": "$F(..., $K=asyncio.$W(...), ...)"
+        },
+        {
+          "pattern-not-inside": "[...]"
+        },
+        {
+          "pattern-not-inside": "lambda $...A: $B"
+        }
+      ]
+    },
+    {
+      "id": "broad-except",
+      "layers": [
+        "services",
+        "repositories"
+      ],
+      "message": "catch the specific exception the call raises, or let it raise; services fail fast and managers decide",
+      "patterns": [
+        {
+          "pattern-either": [
+            {
+              "pattern": "try:\n  ...\nexcept $T:\n  ...\n"
+            },
+            {
+              "pattern": "try:\n  ...\nexcept $T as $E:\n  ...\n"
+            }
+          ]
+        },
+        {
+          "metavariable-regex": {
+            "metavariable": "$T",
+            "regex": "(^|\\W)(Exception|BaseException)(\\W|$)"
+          }
+        },
+        {
+          "pattern-not": "try:\n  ...\nexcept $T:\n  ...\n  raise\n"
+        },
+        {
+          "pattern-not": "try:\n  ...\nexcept $T as $E:\n  ...\n  raise\n"
+        },
+        {
+          "pattern-not": "try:\n  ...\nexcept $T:\n  ...\n  raise ...\n"
+        },
+        {
+          "pattern-not": "try:\n  ...\nexcept $T as $E:\n  ...\n  raise ...\n"
+        },
+        {
+          "pattern-not": "try:\n  ...\nexcept $T:\n  ...\n  raise $X from $Y\n"
+        },
+        {
+          "pattern-not": "try:\n  ...\nexcept $T as $E:\n  ...\n  raise $X from $Y\n"
+        },
+        {
+          "pattern-not": "try:\n  ...\nexcept $T:\n  pass\n"
+        },
+        {
+          "pattern-not": "try:\n  ...\nexcept $T as $E:\n  pass\n"
+        }
+      ]
+    },
+    {
+      "id": "mutable-default-argument",
+      "outside": [
+        "tests"
+      ],
+      "message": "a mutable default is shared by every call; default to None and build the value inside",
+      "pattern-either": [
+        {
+          "pattern": "def $F(..., $A=[...], ...): ..."
+        },
+        {
+          "pattern": "def $F(..., $A={...}, ...): ..."
+        },
+        {
+          "pattern": "def $F(..., $A=list(), ...): ..."
+        },
+        {
+          "pattern": "def $F(..., $A=dict(), ...): ..."
+        },
+        {
+          "pattern": "def $F(..., $A=set(), ...): ..."
+        }
+      ]
+    },
+    {
+      "id": "global-statement",
+      "layers": [
+        "managers",
+        "services",
+        "repositories"
+      ],
+      "message": "module state rebound from a function is a hidden dependency; hold it on an object the caller passes in, or cache it with functools.cache",
+      "pattern": "global $X"
+    },
+    {
+      "id": "components-query-database",
+      "layers": [
+        "components"
+      ],
+      "message": "components reach data through their domain's manager; move the query into a repository or service the manager calls",
+      "pattern-either": [
+        {
+          "pattern": "sqlalchemy.select(...)"
+        },
+        {
+          "pattern": "sqlalchemy.insert(...)"
+        },
+        {
+          "pattern": "sqlalchemy.update(...)"
+        },
+        {
+          "pattern": "sqlalchemy.delete(...)"
+        },
+        {
+          "pattern": "sqlalchemy.text(...)"
+        },
+        {
+          "pattern": "sqlalchemy.future.select(...)"
+        },
+        {
+          "pattern": "sqlalchemy.dialects.postgresql.insert(...)"
+        },
+        {
+          "pattern": "sqlmodel.select(...)"
+        }
+      ]
+    },
+    {
+      "id": "print-call",
+      "layers": [
+        "components",
+        "managers",
+        "services",
+        "repositories"
+      ],
+      "message": "use the module's logger; print bypasses log levels, structure and redaction",
+      "pattern": "print(...)"
+    }
+  ],
+  "hygiene": {
+    "size": {
+      "id": "file-too-long",
+      "message": "a file this long mixes responsibilities; split it into modules (managers into services) instead of growing it",
+      "max_lines": 800
+    },
+    "comments": {
+      "id": "new-comment",
+      "message": "no new code comments; say it in a name, or a one-line docstring (docstrings and JSDoc stay on one line)"
+    },
+    "markdown": {
+      "id": "new-markdown",
+      "message": "no new markdown files; usage goes in the README, plans and notes stay out of the repository",
+      "allow": [
+        "README.md",
+        "*/README.md",
+        "CLAUDE.md",
+        "*/CLAUDE.md",
+        "CHANGELOG.md",
+        "LICENSE.md"
+      ]
+    }
+  }
+}

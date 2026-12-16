@@ -1,0 +1,33 @@
+{
+  "description": "Any repository: file size, comment and markdown hygiene over every language qg reads; no layers, no import or pattern rules.",
+  "layers": [],
+  "detect": {
+    "tests": [
+      "tests",
+      "test"
+    ]
+  },
+  "hygiene": {
+    "size": {
+      "id": "file-too-long",
+      "message": "a file this long mixes responsibilities; split it into modules (managers into services) instead of growing it",
+      "max_lines": 800
+    },
+    "comments": {
+      "id": "new-comment",
+      "message": "no new code comments; say it in a name, or a one-line docstring (docstrings and JSDoc stay on one line)"
+    },
+    "markdown": {
+      "id": "new-markdown",
+      "message": "no new markdown files; usage goes in the README, plans and notes stay out of the repository",
+      "allow": [
+        "README.md",
+        "*/README.md",
+        "CLAUDE.md",
+        "*/CLAUDE.md",
+        "CHANGELOG.md",
+        "LICENSE.md"
+      ]
+    }
+  }
+}

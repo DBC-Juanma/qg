@@ -1,0 +1,9 @@
+[Unit]
+Description=qg weekly dream pass of %i
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/qg dream --repo %h/projects/%i
+WorkingDirectory=%h
+Environment=PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=QG_CLAUDE_CONFIG_DIR=%h/.claude

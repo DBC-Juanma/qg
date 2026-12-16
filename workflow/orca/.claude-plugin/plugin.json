@@ -1,0 +1,5 @@
+{
+  "name": "qg-orca",
+  "version": "0.1.0",
+  "description": "Optional extra for people who run qg inside Orca: opens a qg worker in an Orca tab and passes a brief to a session that lives in an Orca terminal. qg works whole without it."
+}
