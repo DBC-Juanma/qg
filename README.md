@@ -1,8 +1,8 @@
 # qg
 
-qg checks every commit your coding agents write before it ships. A runner verifies the commit in its own sandbox:
-static analysis, an architecture-rules ratchet, the affected tests and Playwright, then a QA agent in a real browser.
-It ends with READY or NOT READY, and deploy scripts refuse a tree without a passing run.
+qg decides when the code your coding agents write may ship. Each change gets a quick check; the changes merged
+together get the full verification: static analysis, an architecture-rules ratchet, the affected tests and Playwright,
+then a QA agent in a real browser. It ends with READY or NOT READY, and deploy scripts refuse code without a READY.
 
 ## Quick start
 
@@ -53,12 +53,25 @@ the first lite waits for that merge. Then use `qg lite` on every change and `qg 
 
 ## What qg is
 
-qg verifies one commit in its own sandbox before it is deployed. `qg verify` queues the commit; a runner daemon
-checks it out in an isolated worktree with cached dependencies, its own ports and a throwaway Postgres, runs the
-deterministic checks first (static analysis, an architecture-rules ratchet, the affected tests, Playwright) and, when
-a phase of work is closed, a headless QA agent that walks the change in a real browser. The run ends with a verdict,
-READY or NOT READY, for the commit's **tree**. Deploy scripts call `qg check` and refuse a tree without a passing
-run. qg is an operator-driven gate for code written by coding agents: the agents iterate, qg decides what may ship.
+qg is an operator-driven gate for code written by coding agents: the agents iterate, qg decides what may ship. In a
+repository that releases through release candidates (RC), work goes through it in this order:
+
+1. **Each change, on its branch.** The agent runs `qg lite` on its commit: static analysis, rules and the affected
+   tests that need no database, in the foreground. `qg review` then has a separate agent read the branch, and the
+   branch merges into the RC's branch, `rc/vNNN`.
+2. **The RC, as it fills.** The runner verifies the tip of `rc/vNNN` by itself, every stage but QA, and a QA agent
+   walks each finished phase of work in a real browser.
+3. **The release.** `qg rc launch` freezes the tip and runs the release: the shared stages once and the QA of every
+   phase, with one verdict, READY or NOT READY.
+4. **The deploy.** The default branch moves to exactly the READY commit. The deploy script calls `qg check`, which
+   refuses code without a passing run.
+
+A repository without RCs uses the same pieces by hand: `qg lite` per change, `qg verify` on a batch of merged work and
+at the close of a phase, `qg check` before the deploy.
+
+A run always verifies one commit, the tip of what was merged, and never a working folder that keeps changing. It has
+its own ports and throwaway Postgres, so several runs and your own servers do not collide. The verdict belongs to the
+commit's **tree**, its exact content.
 
 Python 3.12, `uv`, no dependency but PyYAML. Linux only. qg itself has no tests: a change to it is proven on real
 repos and runs. A repository qg verifies never runs its whole suite by hand: `qg lite` checks a commit, `qg verify`
