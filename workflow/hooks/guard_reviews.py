@@ -15,6 +15,7 @@ from guard_common import (
 )
 from guard_shell import (
     expanded,
+    fans_out,
     line_runs,
     read_only,
     visited_directories,
@@ -56,7 +57,10 @@ def writes_review_records(command: str, cwd: str) -> bool:
         )
 
     inside = any(under(d, REVIEWS_DIR) for d in places)
+    named = inside or any(protected(w) for w in words)
     for run in runs:
+        if run.program and fans_out(run.words) and not read_only(run.program) and named:
+            return True
         targets = [t for t in run.targets if t not in ("/dev/null", "-") and not t.isdigit()]
         if any(map(protected, targets)) or (inside and targets):
             return True

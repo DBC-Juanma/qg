@@ -36,6 +36,8 @@ READ_ONLY_PROGRAMS = {
     "[", ":", "jq", "cut", "tr", "nl", "tac", "rev", "column", "stat", "file", "du", "realpath", "readlink", "basename",
     "dirname", "sha256sum", "md5sum", "date",
 }
+FANOUT_PROGRAMS = {"xargs", "parallel"}
+FANOUT_VALUED = {"-I", "-n", "-P", "-L", "-d", "-E", "-s", "-a", "-j"}
 GIT_READ_FILES = {"log", "show", "diff", "status", "blame", "ls-files", "cat-file"}
 FIND_WRITES = {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"}
 REDIRECT = re.compile(r"\d*>[>|&]?")
@@ -740,7 +742,8 @@ def writes_named(command: str, word: re.Pattern) -> bool:
     """Whether a Bash line may write or delete what `word` names: a command it runs (line_runs) sends output to a path
     `word` matches, or the line names it in a command's code_words (the override `qg-release-manager` as a program
     included) when that same command is not read_only; a line that does not split when it names it anywhere. Each
-    command is judged on its own words: reads, quoted data (prompts, messages) and data heredoc bodies naming it pass,
+    command is judged on its own words, but xargs or parallel running a command that is not read_only counts as
+    naming whatever the line names: reads, quoted data (prompts, messages) and data heredoc bodies naming it pass,
     whatever else the line runs."""
     if not word.search(command):
         return False
@@ -750,8 +753,12 @@ def writes_named(command: str, word: re.Pattern) -> bool:
         return True
     if any(word.search(t) for run in runs for t in run.targets):
         return True
+    named = any(word.search(w) for run in runs for w in code_words(run))
     return any(
-        run.program and not read_only(run.program) and any(word.search(w) for w in code_words(run)) for run in runs
+        run.program
+        and not read_only(run.program)
+        and ((named and fans_out(run.words)) or any(word.search(w) for w in code_words(run)))
+        for run in runs
     )
 
 
@@ -890,6 +897,20 @@ def writes_output(args: list[str]) -> bool:
     return any(n.startswith("--output") or (len(n) > 2 and "--output".startswith(n)) for n in names)
 
 
+def fanned_program(program: list[str]) -> list[str]:
+    """The command xargs or parallel runs, from its first word that is not an option; [] when none."""
+    words = program[1:]
+    while words and words[0].startswith("-"):
+        takes = words[0] in FANOUT_VALUED
+        words = words[2:] if takes else words[1:]
+    return words
+
+
+def fans_out(program: list[str]) -> bool:
+    """Whether a command runs another on arguments it reads from its input (xargs, parallel)."""
+    return bool(program) and program[0].rsplit("/", 1)[-1] in FANOUT_PROGRAMS
+
+
 def read_only(program: list[str]) -> bool:
     """Whether a command, from its program on, only reads files: READ_ONLY_PROGRAMS, rg without --pre, find without
     FIND_WRITES, sed printing line ranges only (sed_prints), git log/show/diff/status/blame/ls-files/cat-file without
@@ -897,6 +918,9 @@ def read_only(program: list[str]) -> bool:
     name, args = program[0].rsplit("/", 1)[-1], program[1:]
     if name in READ_ONLY_PROGRAMS:
         return True
+    if name in FANOUT_PROGRAMS:
+        inner = fanned_program(program)
+        return bool(inner) and read_only(inner)
     if name == "rg":
         return not any(a.startswith("--pre") for a in args)
     if name == "find":

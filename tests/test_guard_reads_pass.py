@@ -127,6 +127,8 @@ def test_writing_the_rc_file_is_a_release_action(
         ("python3 -c \"__import__('importlib').import_module('qg." + "review')\"", "allow"),
         ("echo x > {state}/reviews/a.json", "deny"),
         ("rm -f {state}/reviews/a.json", "deny"),
+        ("ls {state}/reviews/a.json | xargs rm -f", "deny"),
+        ("ls {state}/reviews/a.json | xargs -n 1 grep -l x", "allow"),
     ],
     ids=[
         "grep-a-date-class",
@@ -143,6 +145,8 @@ def test_writing_the_rc_file_is_a_release_action(
         "importlib-by-name",
         "redirect-into-the-records",
         "rm-a-record",
+        "xargs-rm-of-records",
+        "xargs-grep-of-records",
     ],
 )
 def test_every_read_and_script_passes_and_a_record_write_is_refused(
