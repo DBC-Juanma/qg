@@ -382,9 +382,9 @@ def change_paths(repo: str, base: str, sha: str, against: str | None = None) -> 
     return sorted({*paths_between(repo, base, sha), *against_branch})
 
 
-def diff_between(repo: str, base: str, sha: str) -> str:
-    """Returns the unified `git diff base..sha`, unstripped."""
-    result = _git(repo, "diff", f"{base}..{sha}")
+def diff_between(repo: str, base: str, sha: str, paths: list[str] | None = None) -> str:
+    """Returns the unified `git diff base..sha`, unstripped; only of `paths` when given."""
+    result = _git(repo, "diff", f"{base}..{sha}", *(["--", *paths] if paths is not None else []))
     if result.returncode != 0:
         die(f"git diff {base}..{sha} failed in {repo}: {result.stderr.strip()}")
     return result.stdout

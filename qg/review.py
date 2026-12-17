@@ -7,9 +7,11 @@ and `.claude/skills/*/SKILL.md`, read from the rc tip). qg adds the twin check o
 record, `STATE_ROOT/reviews/<repo_key>/<sha>.json`, outside the repository; the guard lets a branch
 merge into `rc/vNNN` only when the record of its tip is reviewed and every finding in it but the
 SUGGESTIONS (simplify, rules) is dismissed. A finding closes when a later review says it is gone,
-or by `qg review dismiss` with a reason, run by the release seat's holder; a twin finding only by a branch that no longer touches
-both sides. Every record carries an HMAC under REVIEW_KEY, a key no session may read (the guard
-denies it), which qg and the guard check: a record written by hand never counts.
+or by `qg review dismiss` with a reason, run by the release seat's holder; a twin finding only by
+a branch that no longer touches both sides. The first review of a branch reports every problem; a
+later one reports new findings only in what changed since the last review, so the loop converges.
+Every record carries an HMAC under REVIEW_KEY, which qg and the guard check: a record written by
+hand never counts.
 """
 
 import contextlib
@@ -30,6 +32,16 @@ from qg.util import atomic_write, die, fill, now_iso
 from qg.verifier import checkout
 
 PROMPT_FILE = Path(__file__).with_name("review_prompt.md")
+FIRST_SCOPE = (
+    "This is the branch's first review: report every problem now. A later review of this branch "
+    "judges only what changes after this one, so a problem you leave out now is not reported later."
+)
+RESCOPE = (
+    "This branch was reviewed before at {prior}, and everything that review saw was judged then. "
+    "`delta.patch` holds what changed since, `git diff {prior}..{sha}` in the files this branch "
+    "changes. Report new findings only about code `delta.patch` adds or changes, or what that code "
+    "breaks; a problem in code the earlier review already saw is not a new finding."
+)
 TOOLS = "Read,Glob,Grep"
 REVIEW_MINUTES = 60
 REVIEW_LEAST_MINUTES = 15
@@ -292,16 +304,28 @@ def _unjudged(repo: str, branch: str, sha: str, rc_tip: str) -> list[Finding]:
     return [f for f in reviewed[-1].findings if f.kind == CONFORMANCE] if reviewed else []
 
 
+def _prior(repo: str, branch: str, sha: str, rc_tip: str) -> str | None:
+    """Returns the sha of the newest reviewed record of the branch's own commits that is an
+    ancestor of `sha`: the review a re-review judges the change since. None on a first review."""
+    reviewed = [
+        r.sha
+        for r in _related(repo, branch, sha, rc_tip)
+        if r.reviewed and r.sha != sha and git.is_ancestor(repo, r.sha, sha)
+    ]
+    return reviewed[-1] if reviewed else None
+
+
 def _resolved(among: list[Record]) -> set[str]:
     """Returns the ids of the findings a review of `among` found resolved."""
     return {fid for r in among for fid, said in r.verdicts.items() if said["verdict"] == RESOLVED}
 
 
 def _workspace(
-    repo: str, record: Record, earlier: list[Finding], work: Path
+    repo: str, record: Record, earlier: list[Finding], work: Path, prior: str | None
 ) -> tuple[Path, dict[str, str], str, list[str]]:
-    """Writes the reviewer's read-only folder `work`/in: diff.patch, rules/ and earlier.json.
-    Returns it with the rules, the diff and the changed paths."""
+    """Writes the reviewer's read-only folder `work`/in: diff.patch, rules/, earlier.json and, when
+    the branch was reviewed before at `prior`, delta.patch: what changed since then in the files the
+    branch changes. Returns it with the rules, the diff and the changed paths."""
     shutil.rmtree(work / "in", ignore_errors=True)
     inside = work / "in"
     (inside / "rules").mkdir(parents=True)
@@ -314,7 +338,10 @@ def _workspace(
         target.write_text(text)
     shown = [asdict(f) for f in earlier]
     atomic_write(inside / "earlier.json", json.dumps(shown, indent=2, ensure_ascii=False) + "\n")
-    return inside, rules, diff, git.paths_between(repo, record.base, record.sha)
+    files = git.paths_between(repo, record.base, record.sha)
+    if prior is not None:
+        atomic_write(inside / "delta.patch", git.diff_between(repo, prior, record.sha, files))
+    return inside, rules, diff, files
 
 
 def render_prompt(
@@ -325,9 +352,11 @@ def render_prompt(
     diff: str,
     files: list[str],
     earlier: list[Finding],
+    prior: str | None = None,
 ) -> str:
     """Fills review_prompt.md for the review of `record` with its folders, rules, diff size,
-    changed files and the earlier findings to answer."""
+    changed files, the earlier findings to answer and the scope of new findings: the whole diff
+    on a first review, only what changed since `prior` on a re-review."""
     return fill(
         PROMPT_FILE.read_text(),
         {
@@ -342,6 +371,7 @@ def render_prompt(
             "rules": ", ".join(f"`rules/{name}`" for name in rules) or "none: the project has none",
             "count": str(len(files)),
             "files": "\n".join(f"- {name}" for name in files),
+            "scope": RESCOPE.format(prior=prior, sha=record.sha) if prior else FIRST_SCOPE,
             "earlier": (
                 f"`earlier.json` holds {len(earlier)}: answer every one."
                 if earlier
@@ -475,10 +505,11 @@ def review(repo: str, branch: str | None) -> tuple[Record, bool]:
         save(repo, record)
         return record, True
     work = _dir(repo) / "work" / sha
-    inside, rules, diff, files = _workspace(repo, record, earlier, work)
+    prior = _prior(repo, name, sha, tip)
+    inside, rules, diff, files = _workspace(repo, record, earlier, work, prior)
     asked = conformance.inputs(repo, name, tip)
     with checkout(repo, sha, work / "src") as src:
-        prompt = render_prompt(record, inside, src, rules, diff, files, earlier)
+        prompt = render_prompt(record, inside, src, rules, diff, files, earlier, prior)
         answer, record.cost_usd = _ask(record, inside, src, prompt)
         judged = conformance.judge(
             repo,

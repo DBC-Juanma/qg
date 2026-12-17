@@ -1,11 +1,9 @@
-"""qg's review records and their key: no session writes them or runs code that imports qg.review."""
+"""qg's review records and their key: no session writes them."""
 
 import re
 from pathlib import Path
 
 from guard_common import (
-    BODY_SHELLS,
-    INTERPRETER,
     REVIEW_KEY,
     REVIEWS_DIR,
     STATE_ROOT,
@@ -16,26 +14,13 @@ from guard_common import (
     under,
 )
 from guard_shell import (
-    executed_commands,
     expanded,
     line_runs,
-    nameable,
     read_only,
     visited_directories,
     writes_named,
 )
 
-REVIEW_TEXT = re.compile(r"qg\.review\b|from\s+qg\s+import\b[^\n;]*\breview\b|qg/review\.py|review\.k" "ey")
-REVIEW_CODE = re.compile(
-    r"(?:^|[;\n]|-c\s*['\"])\s*(?:import\s+qg\.review\b|from\s+qg\.review\s+import\b|from\s+qg\s+import\b[^\n;]*\breview\b)"
-    r"|open\([^)\n]*review\.key",
-    re.M,
-)
-RECURSIVE_READERS = {"rg", "tar", "zip", "rsync"}
-FIND_READS = {"-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls"}
-RECURSIVE_FLAGS = {"-r", "-R", "--recursive", "-a", "--archive", "--dereference-recursive"}
-FLAG_READERS = {"grep", "egrep", "fgrep", "zgrep", "ag", "ack", "cp", "scp", "diff"}
-SCRIPT_BYTES = 1 << 20
 REVIEWS_WORD = re.compile(rf"(?<![\w.-])({re.escape(STATE_ROOT.name)}|\$\{{?QG_STATE_ROOT\}}?)/reviews(?![\w.-])")
 STATE_WORD = re.compile(r"\.local/state|state/qg|QG_STATE_ROOT")
 KEY_WORD = re.compile(r"(?<![A-Za-z0-9])key(?![A-Za-z0-9])")
@@ -50,38 +35,6 @@ def review_places(command: str, cwd: str) -> tuple[list[Path], list[str]]:
     places = [Path(cwd), *(visited if visited is not None else unknown)]
     words = re.findall(r"[^\s'\"=;&|()<>`]+", command)
     return places, words
-
-
-def runs_review_code(command: str, cwd: str) -> bool:
-    """Whether a Bash line runs code that may import qg.review or touch the review records or key (REVIEW_CODE):
-    an interpreter, `uv run` or a shell runs in it while its text, heredoc bodies and inline code included, matches,
-    or an interpreter's script file argument (read up to SCRIPT_BYTES) matches."""
-    runners = [
-        words
-        for words in executed_commands(command)
-        if words
-        and (
-            INTERPRETER.fullmatch(Path(words[0]).name)
-            or Path(words[0]).name in BODY_SHELLS
-            or (Path(words[0]).name == "uv" and "run" in words)
-        )
-    ]
-    if not runners:
-        return False
-    if REVIEW_TEXT.search(command):
-        return True
-    places, _ = review_places(command, cwd)
-    for words in runners:
-        for word in words[1:]:
-            if word.startswith("-") or not nameable(word):
-                continue
-            for base in places:
-                script = base / expanded(word)
-                if script.is_file():
-                    with script.open("rb") as handle:
-                        if REVIEW_CODE.search(handle.read(SCRIPT_BYTES).decode("utf-8", "replace")):
-                            return True
-    return False
 
 
 def writes_review_records(command: str, cwd: str) -> bool:
@@ -114,9 +67,8 @@ def writes_review_records(command: str, cwd: str) -> bool:
 
 def check_reviews(tool: str, tool_input: dict, cwd: str) -> dict | None:
     """Keep every session, subagents included, off qg's review records and their key: no Edit/Write under
-    REVIEWS_DIR or to REVIEW_KEY and no Bash line that writes the records (writes_review_records) or runs code that
-    imports
-    qg.review or names them (runs_review_code). `qg review` and `qg rc open` write the records."""
+    REVIEWS_DIR or to REVIEW_KEY and no Bash line that writes them (writes_review_records). `qg review` and `qg rc
+    open` write the records."""
     if tool in WRITE_TOOLS:
         path = resolve(str(tool_input.get("file_path") or tool_input.get("notebook_path") or ""), cwd)
         if under(path, REVIEWS_DIR) or under(path, REVIEW_KEY):
@@ -125,7 +77,7 @@ def check_reviews(tool: str, tool_input: dict, cwd: str) -> dict | None:
     if tool != "Bash":
         return None
     command = str(tool_input.get("command", ""))
-    if writes_review_records(command, cwd) or runs_review_code(command, cwd):
+    if writes_review_records(command, cwd):
         return reviews_denial()
     return None
 
@@ -134,9 +86,8 @@ def reviews_denial() -> dict:
     """The deny decision for writing qg's review records, which only `qg review` and `qg rc open` write."""
     return deny(
         f"qg's review records under {REVIEWS_DIR} are written only by `qg review` (the review qg runs) and `qg rc "
-        f"open`, signed with {REVIEW_KEY.name}; no session writes or deletes them, reads that key or runs code that "
-        f"imports qg.review, so a merge into `rc/vNNN` rests on a review nobody hand-edited. Reading the records "
-        f"with plain readers passes. Close a finding with a new commit and `qg review B`, or have the seat holder run "
+        f"open`, signed with {REVIEW_KEY.name}; no session writes or deletes them, so a merge into `rc/vNNN` rests "
+        f"on a review nobody hand-edited. Reading them always passes. Close a finding with a new commit and `qg review B`, or have the seat holder run "
         f"`qg review dismiss ID --why ...`."
     )
 

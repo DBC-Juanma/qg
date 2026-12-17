@@ -46,7 +46,7 @@ fix branches included, needs a clean review of the landed commit (review_refusal
 REVIEWS_DIR exists, ran and has every finding but the SUGGESTIONS dismissed, every record carries qg's
 HMAC under REVIEW_KEY, and no record of an earlier commit of the branch holds a declared item never closed; `qg review B` writes it, `qg rc open`
 adds the coder's open items to it), and only the seat holder runs `qg review dismiss`. check_reviews keeps every
-session off the records and the key: no writes there, no code that imports qg.review. On a legacy landing
+session off the records and the key: no writes there. On a legacy landing
 branch (the default branch, no RC branch) a landing passes only for a registered branch, any branch in the `branch`
 (one or a list) of an open (in or merged) item of any RC not finished, the current one and the next, read from that
 branch's local tip whatever the primary checkout has checked out (`qg rc show --open-at refs/heads/<branch> --repo

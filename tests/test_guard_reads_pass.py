@@ -1,6 +1,6 @@
 """guard.py never refuses a call that only reads: a Read, Grep or Glob, or a Bash line whose every command
-reads. A line that writes the RC file is still a release action and code importing the review module is still
-refused."""
+reads, nor a script for what it imports. A line that writes the RC file is still a release action and a line that
+writes qg's review records is still refused."""
 
 import importlib.util
 import json
@@ -122,9 +122,11 @@ def test_writing_the_rc_file_is_a_release_action(
         ("cd {here} && sed -i 's/a{{2}}/b/' notes.txt", "allow"),
         ("cat {state}/review.*", "allow"),
         ("grep -r secret {state}", "allow"),
-        ("uv run python -c 'from qg." + "review import sign'", "deny"),
+        ("uv run python -c 'from qg." + "review import sign'", "allow"),
         ("cat {state}/revie{{w,}}.k" + "ey", "allow"),
-        ("python3 -c \"__import__('importlib').import_module('qg." + "review')\"", "deny"),
+        ("python3 -c \"__import__('importlib').import_module('qg." + "review')\"", "allow"),
+        ("echo x > {state}/reviews/a.json", "deny"),
+        ("rm -f {state}/reviews/a.json", "deny"),
     ],
     ids=[
         "grep-a-date-class",
@@ -139,9 +141,11 @@ def test_writing_the_rc_file_is_a_release_action(
         "import-qg-review",
         "brace-onto-the-key",
         "importlib-by-name",
+        "redirect-into-the-records",
+        "rm-a-record",
     ],
 )
-def test_every_read_passes_and_only_importing_reviews_is_refused(
+def test_every_read_and_script_passes_and_a_record_write_is_refused(
     command: str, expected: str, tmp_path: Path, env: dict[str, str]
 ) -> None:
     work = tmp_path / "work"

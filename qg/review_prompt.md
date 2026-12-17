@@ -20,6 +20,8 @@ First read every file under `rules/` completely. Then read the whole diff. Read 
 (callers, the functions a change uses, helpers that already exist) wherever the diff alone cannot tell you whether a
 change is right.
 
+{scope}
+
 Report three kinds of findings, only about code this diff adds or changes, or what that code breaks:
 
 - `correctness`: a bug. Wrong logic, a broken caller, a missed case, an error swallowed, a race, a security hole, a
