@@ -93,8 +93,8 @@ def big(tmp_path: Path) -> Path:
 @pytest.mark.parametrize(
     ("claude", "agy", "expected"),
     [
-        (("Read", {"file_path": "big.py"}), ("view_file", {"AbsolutePath": "big.py"}), "deny"),
-        (("Read", {"file_path": "big.py"}), ("read_file", {"Path": "big.py"}), "deny"),
+        (("Read", {"file_path": "big.py"}), ("view_file", {"AbsolutePath": "big.py"}), "allow"),
+        (("Read", {"file_path": "big.py"}), ("read_file", {"Path": "big.py"}), "allow"),
         (
             ("Read", {"file_path": "big.py", "offset": 10, "limit": 41}),
             ("read_file", {"Path": "big.py", "StartLine": 10, "EndLine": 50, "toolSummary": "x"}),
@@ -103,7 +103,7 @@ def big(tmp_path: Path) -> Path:
         (
             ("Bash", {"command": "cat big.py"}),
             ("run_command", {"CommandLine": "cat big.py"}),
-            "deny",
+            "allow",
         ),
         (
             ("Bash", {"command": "sed -n 1,40p big.py"}),
@@ -127,7 +127,12 @@ def test_a_command_is_judged_in_its_own_directory(
 ) -> None:
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
-    event = agy_pre("run_command", {"CommandLine": "cat big.py", "Cwd": str(big.parent)}, elsewhere)
+    project = released_repo(tmp_path / "project")
+    event = agy_pre(
+        "run_command",
+        {"CommandLine": "git commit -q --allow-empty -m x", "Cwd": str(project)},
+        elsewhere,
+    )
     assert agy_decision(run(TRANSLATE, event, env))[0] == "deny"
 
 
@@ -136,9 +141,9 @@ def test_a_command_is_judged_in_its_own_directory(
     [
         ("teleport_files", {"From": "a", "To": "b"}, "allow"),
         ("read_resource", {"Uri": "file:///etc/hostname"}, "allow"),
-        ("read_file", {"Path": "big.py", "Mode": "text"}, "deny"),
+        ("read_file", {"Path": "big.py", "Mode": "text"}, "allow"),
         ("read_file", {"Path": "big.py", "StartLine": 1, "EndLine": 40, "Mode": "text"}, "allow"),
-        ("read_file", {"Path": "missing.py", "AbsolutePath": "big.py"}, "deny"),
+        ("read_file", {"Path": "missing.py", "AbsolutePath": "big.py"}, "allow"),
         ("write_file", {"Path": "new.py", "Content": "x", "Mode": "w"}, "allow"),
         ("write_file", {"Path": "new.py"}, "allow"),
         ("write_file", {"Path": "new.py", "Content": "a", "CodeContent": "b"}, "allow"),
@@ -151,9 +156,17 @@ def test_a_command_is_judged_in_its_own_directory(
         ),
         ("edit_file", {"Path": "new.py", "Edits": [{"Target": "a", "Old": "c"}]}, "allow"),
         ("send_command_input", {"CommandId": "1", "Input": "y\n"}, "allow"),
-        ("send_command_input", {"CommandId": "1", "Input": "cat big.py\n"}, "deny"),
+        (
+            "send_command_input",
+            {"CommandId": "1", "Input": "git remote set-head origin main\n"},
+            "deny",
+        ),
         ("manage_task", {"Action": "status", "TaskId": "t"}, "allow"),
-        ("manage_task", {"Action": "SEND_INPUT", "TaskId": "t", "Input": "cat big.py\n"}, "deny"),
+        (
+            "manage_task",
+            {"Action": "SEND_INPUT", "TaskId": "t", "Input": "git remote set-head origin main\n"},
+            "deny",
+        ),
         ("search_web", {"query": "x"}, "allow"),
     ],
     ids=[

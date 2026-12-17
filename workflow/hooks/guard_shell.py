@@ -33,7 +33,8 @@ ATTACHED_CREATE_OPTIONS = ("-b", "-B", "-c", "-C")
 RC_VALUE_OPTIONS = {"--repo", "--rc"}
 READ_ONLY_PROGRAMS = {
     "cat", "head", "tail", "less", "grep", "wc", "ls", "diff", "cd", "pwd", "echo", "printf", "true", "read", "test",
-    "[", ":",
+    "[", ":", "jq", "cut", "tr", "nl", "tac", "rev", "column", "stat", "file", "du", "realpath", "readlink", "basename",
+    "dirname", "sha256sum", "md5sum", "date",
 }
 GIT_READ_FILES = {"log", "show", "diff", "status", "blame", "ls-files", "cat-file"}
 FIND_WRITES = {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"}
@@ -693,6 +694,21 @@ def data_options(program: list[str]) -> set[str]:
     return DATA_OPTIONS.get(f"git {sub[0]}" if sub else name, set())
 
 
+def reads_only(command: str) -> bool:
+    """Whether a Bash line only reads: it splits (line_runs), every command it runs is read_only and every output
+    target is /dev/null, `-` or a descriptor. Such a line is never refused."""
+    try:
+        runs = line_runs(command)
+    except CannotTell:
+        return False
+    for run in runs:
+        if any(t not in ("/dev/null", "-") and not t.isdigit() for t in run.targets):
+            return False
+        if run.program and not run.program[0].startswith("#") and not read_only(run.program):
+            return False
+    return True
+
+
 def code_words(run: Run) -> list[str]:
     """A command's words with the values of its data_options left out (`-m value`, `--body=value`, `-mvalue`)."""
     if not run.program:
@@ -723,8 +739,9 @@ def code_text(command: str) -> str:
 def writes_named(command: str, word: re.Pattern) -> bool:
     """Whether a Bash line may write or delete what `word` names: a command it runs (line_runs) sends output to a path
     `word` matches, or the line names it in a command's code_words (the override `qg-release-manager` as a program
-    included) and runs a command that is not read_only or sends output to any file; a line that does not split when
-    it names it anywhere. Reads, quoted data (prompts, messages) and data heredoc bodies naming it pass."""
+    included) when that same command is not read_only; a line that does not split when it names it anywhere. Each
+    command is judged on its own words: reads, quoted data (prompts, messages) and data heredoc bodies naming it pass,
+    whatever else the line runs."""
     if not word.search(command):
         return False
     try:
@@ -733,10 +750,9 @@ def writes_named(command: str, word: re.Pattern) -> bool:
         return True
     if any(word.search(t) for run in runs for t in run.targets):
         return True
-    if not any(word.search(w) for run in runs for w in code_words(run)):
-        return False
-    files = [t for run in runs for t in run.targets if t not in ("/dev/null", "-") and not t.isdigit()]
-    return bool(files) or any(run.program and not read_only(run.program) for run in runs)
+    return any(
+        run.program and not read_only(run.program) and any(word.search(w) for w in code_words(run)) for run in runs
+    )
 
 
 def literal(word: str, what: str) -> str:

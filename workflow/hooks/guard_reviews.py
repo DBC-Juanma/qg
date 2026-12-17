@@ -1,8 +1,5 @@
-"""qg's review records and their key: no session writes the records, reads the key or runs code
-that imports qg.review."""
+"""qg's review records and their key: no session writes them or runs code that imports qg.review."""
 
-import glob as globmod
-import os
 import re
 from pathlib import Path
 
@@ -55,43 +52,6 @@ def review_places(command: str, cwd: str) -> tuple[list[Path], list[str]]:
     return places, words
 
 
-def reads_review_key(command: str, cwd: str) -> bool:
-    """Whether a Bash line may read REVIEW_KEY: it names `review.key`; or it says `key` as a word while naming or working in
-    STATE_ROOT; or a glob word expands on disk to the key; or a recursive content reader (rg, tar, zip, rsync, find
-    with -exec/-ok/-fprint, or FLAG_READERS with a recursive flag such as `grep -r`, `cp -r`) runs on STATE_ROOT or a
-    directory above it (its path words, else the directory it works in)."""
-    if "review.key" in command:
-        return True
-    places, words = review_places(command, cwd)
-
-    def bases(word: str) -> list[Path]:
-        """The directories a word resolves to: itself when absolute, else against each working directory."""
-        text = expanded(word)
-        return [Path(text)] if text.startswith("/") else [d / text for d in places]
-
-    if KEY_WORD.search(command) and any(under(b, STATE_ROOT) for w in words for b in bases(w)):
-        return True
-    key = os.path.realpath(REVIEW_KEY)
-    for word in words:
-        dynamic = re.search(r"[{`]", word)
-        if dynamic and any(under(STATE_ROOT, b) or under(b, STATE_ROOT) for b in bases(re.split(r"[{`]", word)[0] or ".")):
-            return True
-        if re.search(r"[*?\[{]", word) and any(
-            os.path.realpath(hit) == key for base in bases(word) for hit in globmod.glob(str(base), recursive=True)
-        ):
-            return True
-    for program in executed_commands(command):
-        name = Path(program[0]).name if program else ""
-        finds = name == "find" and FIND_READS & set(program[1:])
-        flagged = name in FLAG_READERS and RECURSIVE_FLAGS & set(program[1:])
-        if not program or not (name in RECURSIVE_READERS or finds or flagged):
-            continue
-        named = [b for w in program[1:] if not w.startswith("-") and nameable(w) for b in bases(w) if b.is_dir()]
-        if any(under(STATE_ROOT, b) for b in named or places[-1:]):
-            return True
-    return False
-
-
 def runs_review_code(command: str, cwd: str) -> bool:
     """Whether a Bash line runs code that may import qg.review or touch the review records or key (REVIEW_CODE):
     an interpreter, `uv run` or a shell runs in it while its text, heredoc bodies and inline code included, matches,
@@ -126,9 +86,9 @@ def runs_review_code(command: str, cwd: str) -> bool:
 
 def writes_review_records(command: str, cwd: str) -> bool:
     """Whether a Bash line may write or delete a review record: writes_reviews reads it so, or a word or output target
-    resolves, against any directory the line works in, to REVIEWS_DIR, a path inside it or REVIEW_KEY while the line
-    runs a command that is not read_only or sends output to a file; a line that does not split counts when it names
-    `reviews` and works in STATE_ROOT or above."""
+    resolves, against any directory the line works in, to REVIEWS_DIR, a path inside it or REVIEW_KEY as an output
+    target, or as a word of a command that is not read_only (a command that is not read_only run inside REVIEWS_DIR
+    counts too); a line that does not split counts when it names `reviews` and works in STATE_ROOT or above."""
     if writes_reviews(command):
         return True
     places, words = review_places(command, cwd)
@@ -136,38 +96,36 @@ def writes_review_records(command: str, cwd: str) -> bool:
         runs = line_runs(command)
     except CannotTell:
         return "reviews" in command and any(under(STATE_ROOT, d) for d in places)
-    targets = [t for run in runs for t in run.targets if t not in ("/dev/null", "-") and not t.isdigit()]
-    writing = bool(targets) or any(run.program and not read_only(run.program) for run in runs)
-    hits = [
-        word
-        for word in [*words, *targets]
-        for base in places
-        if under(base / expanded(word), REVIEWS_DIR) or under(base / expanded(word), REVIEW_KEY)
-    ]
+    def protected(word: str) -> bool:
+        """Whether a word resolves, against a directory the line works in, to the records or the key."""
+        return any(
+            under(base / expanded(word), REVIEWS_DIR) or under(base / expanded(word), REVIEW_KEY) for base in places
+        )
+
     inside = any(under(d, REVIEWS_DIR) for d in places)
-    return writing and (bool(hits) or inside)
+    for run in runs:
+        targets = [t for t in run.targets if t not in ("/dev/null", "-") and not t.isdigit()]
+        if any(map(protected, targets)) or (inside and targets):
+            return True
+        if run.program and not read_only(run.program) and (inside or any(map(protected, run.program[1:]))):
+            return True
+    return False
 
 
 def check_reviews(tool: str, tool_input: dict, cwd: str) -> dict | None:
     """Keep every session, subagents included, off qg's review records and their key: no Edit/Write under
-    REVIEWS_DIR or to REVIEW_KEY, no Read of REVIEW_KEY, no Grep or Glob over STATE_ROOT or the key, and no Bash line
-    that writes the records (writes_review_records), may read the key (reads_review_key) or runs code that imports
+    REVIEWS_DIR or to REVIEW_KEY and no Bash line that writes the records (writes_review_records) or runs code that
+    imports
     qg.review or names them (runs_review_code). `qg review` and `qg rc open` write the records."""
     if tool in WRITE_TOOLS:
         path = resolve(str(tool_input.get("file_path") or tool_input.get("notebook_path") or ""), cwd)
         if under(path, REVIEWS_DIR) or under(path, REVIEW_KEY):
             return reviews_denial()
         return None
-    if tool == "Read":
-        return reviews_denial() if under(resolve(str(tool_input.get("file_path", "")), cwd), REVIEW_KEY) else None
-    if tool in ("Grep", "Glob"):
-        path = resolve(str(tool_input.get("path") or cwd), cwd)
-        broad = under(path, STATE_ROOT) or under(STATE_ROOT, path)
-        return reviews_denial() if broad or under(path, REVIEW_KEY) else None
     if tool != "Bash":
         return None
     command = str(tool_input.get("command", ""))
-    if writes_review_records(command, cwd) or reads_review_key(command, cwd) or runs_review_code(command, cwd):
+    if writes_review_records(command, cwd) or runs_review_code(command, cwd):
         return reviews_denial()
     return None
 

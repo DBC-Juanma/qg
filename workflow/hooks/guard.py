@@ -1,4 +1,5 @@
-"""Claude Code hook: keeps large payloads out of the main thread and reserves release work to the session holding each project's release seat.
+"""Claude Code hook: reserves release work to the session holding each project's release seat. A call that only
+reads (Read, Grep, Glob, or a Bash line whose every command reads and writes no file, reads_only) is never refused.
 
 Input: the hook event JSON on stdin. Output: a deny decision or extra context (PreToolUse, UserPromptSubmit,
 PostToolUse) or a top-level block decision (Stop) as JSON on stdout, or nothing. Release rules apply to every call, subagents included: in a repository
@@ -45,7 +46,7 @@ fix branches included, needs a clean review of the landed commit (review_refusal
 REVIEWS_DIR exists, ran and has every finding but the SUGGESTIONS dismissed, every record carries qg's
 HMAC under REVIEW_KEY, and no record of an earlier commit of the branch holds a declared item never closed; `qg review B` writes it, `qg rc open`
 adds the coder's open items to it), and only the seat holder runs `qg review dismiss`. check_reviews keeps every
-session off the records and the key: no writes there, no read of the key, no code that imports qg.review. On a legacy landing
+session off the records and the key: no writes there, no code that imports qg.review. On a legacy landing
 branch (the default branch, no RC branch) a landing passes only for a registered branch, any branch in the `branch`
 (one or a list) of an open (in or merged) item of any RC not finished, the current one and the next, read from that
 branch's local tip whatever the primary checkout has checked out (`qg rc show --open-at refs/heads/<branch> --repo
@@ -105,7 +106,7 @@ from guard_common import (
 )
 from guard_gate import record_landings
 from guard_holder import holder_lines, stop_gate
-from guard_limits import check_bash, check_read
+from guard_limits import check_bash
 from guard_release import check_release
 from guard_reviews import check_reviews
 from guard_seats import project_of, seat_holder, session_alive
@@ -116,6 +117,7 @@ from guard_shell import (
     positionals,
     raw_commands,
     read_only,
+    reads_only,
     shell_text,
 )
 
@@ -132,6 +134,7 @@ SIBLINGS = (
     "guard_release",
     "guard_holder",
 )
+READ_TOOLS = frozenset({"Read", "Grep", "Glob"})
 LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 GRILL_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".grill-with-ui"
 GRILL_EVENTS_DENIAL = (
@@ -340,6 +343,8 @@ def decide(event: dict) -> dict | None:
         return None
     session = str(event.get("session_id") or "unknown")
     tool, tool_input, cwd = event.get("tool_name", ""), event.get("tool_input") or {}, event.get("cwd", ".")
+    if tool in READ_TOOLS or (tool == "Bash" and reads_only(str(tool_input.get("command", "")))):
+        return None
     if tool == "Bash" and remote_head_write(str(tool_input.get("command", ""))):
         return deny(REMOTE_HEAD_DENIAL)
     if tool in WRITE_TOOLS and is_grill_events(str(resolve(str(tool_input.get("file_path") or ""), cwd))):
@@ -357,9 +362,7 @@ def decide(event: dict) -> dict | None:
     if (released and "permissionDecision" in released["hookSpecificOutput"]) or event.get("agent_id"):
         return released
     other = None
-    if tool == "Read":
-        other = check_read(tool_input, cwd)
-    elif tool == "Bash":
+    if tool == "Bash":
         other = check_bash(tool_input, cwd)
     return other or released
 

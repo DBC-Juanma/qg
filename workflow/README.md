@@ -18,8 +18,10 @@ What `install` does:
 ## Plugin `qg`
 
 - `hooks/guard.py` runs before and after tool calls, on every prompt and when a session stops (`hooks/hooks.json`).
-  - In the main thread only (subagent calls carry `agent_id` and pass): it blocks reading or dumping files over
-    800 lines and a bare `claude --bg`/`-w` worker launch.
+  - A call that only reads (Read, Grep, Glob, or a Bash line whose every command reads and writes no file) is never
+    refused.
+  - In the main thread only (subagent calls carry `agent_id` and pass): it blocks a bare `claude --bg`/`-w` worker
+    launch.
   - For every session and subagent, the release rules: in a repository whose default branch (the branch of
     `origin/HEAD`, else `master`, else `main`) lists `verify.release_branches` in its `.qg/verify.json`, one session
     holds the project's release seat and the rest are denied what the seat reserves. The seat is kept in
