@@ -38,6 +38,7 @@ READ_ONLY_PROGRAMS = {
 }
 FANOUT_PROGRAMS = {"xargs", "parallel"}
 FANOUT_VALUED = {"-I", "-n", "-P", "-L", "-d", "-E", "-s", "-a", "-j"}
+FANOUT_FLAGS = {"-0", "-r", "-t", "-x", "--null", "--no-run-if-empty", "--verbose", "--exit"}
 GIT_READ_FILES = {"log", "show", "diff", "status", "blame", "ls-files", "cat-file"}
 FIND_WRITES = {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"}
 REDIRECT = re.compile(r"\d*>[>|&]?")
@@ -108,11 +109,14 @@ def visited_directories(command: str, cwd: str) -> list[Path] | None:
 
 
 def unwrapped(words: list[str]) -> list[str]:
-    """A command's words from its program on, past variable assignments and wrappers with their options."""
+    """A command's words from its program on, past variable assignments and wrappers with their options; xargs with an
+    option fanned_program does not know stays the program."""
     while words:
         head = words[0]
         if re.fullmatch(r"[A-Za-z_]\w*=\S*", head):
             words = words[1:]
+        elif head == "xargs" and len(words) > 1 and not fanned_program(words):
+            break
         elif head in COMMAND_WRAPPERS:
             words = words[1:]
             while words and (words[0].startswith("-") or (head == "env" and "=" in words[0])):
@@ -898,11 +902,17 @@ def writes_output(args: list[str]) -> bool:
 
 
 def fanned_program(program: list[str]) -> list[str]:
-    """The command xargs or parallel runs, from its first word that is not an option; [] when none."""
+    """The command xargs or parallel runs, from its first word that is not an option; [] when none or on an option
+    it does not know (its value could be taken for the command)."""
     words = program[1:]
     while words and words[0].startswith("-"):
-        takes = words[0] in FANOUT_VALUED
-        words = words[2:] if takes else words[1:]
+        flag = words[0]
+        if flag in FANOUT_VALUED:
+            words = words[2:]
+        elif flag in FANOUT_FLAGS or flag[:2] in FANOUT_VALUED or (flag.startswith("--") and "=" in flag):
+            words = words[1:]
+        else:
+            return []
     return words
 
 
@@ -918,6 +928,8 @@ def read_only(program: list[str]) -> bool:
     name, args = program[0].rsplit("/", 1)[-1], program[1:]
     if name in READ_ONLY_PROGRAMS:
         return True
+    if name == "parallel":
+        return False
     if name in FANOUT_PROGRAMS:
         inner = fanned_program(program)
         return bool(inner) and read_only(inner)
