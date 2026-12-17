@@ -132,6 +132,8 @@ def test_writing_the_rc_file_is_a_release_action(
         ("ls {state}/reviews/a.json | xargs --delimiter cat rm -f", "deny"),
         ("ls {state}/reviews/a.json | parallel cat rm -f", "deny"),
         ("ls {state}/reviews/a.json | xargs -n1 -0 grep -l x", "allow"),
+        ("ls {state}/reviews/a.json | xargs -E cat rm -f", "deny"),
+        ("ls {state}/reviews/a.json | xargs -a cat rm -f", "deny"),
     ],
     ids=[
         "grep-a-date-class",
@@ -153,6 +155,8 @@ def test_writing_the_rc_file_is_a_release_action(
         "xargs-unknown-option-hiding-rm",
         "parallel-runs-through-a-shell",
         "xargs-attached-values-read",
+        "xargs-end-marker-hiding-rm",
+        "xargs-arg-file-hiding-rm",
     ],
 )
 def test_every_read_and_script_passes_and_a_record_write_is_refused(

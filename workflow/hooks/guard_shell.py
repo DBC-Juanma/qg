@@ -109,14 +109,17 @@ def visited_directories(command: str, cwd: str) -> list[Path] | None:
 
 
 def unwrapped(words: list[str]) -> list[str]:
-    """A command's words from its program on, past variable assignments and wrappers with their options; xargs with an
-    option fanned_program does not know stays the program."""
+    """A command's words from its program on, past variable assignments and wrappers with their options; past xargs, the
+    command fanned_program reads, and xargs with an option it does not know stays the program."""
     while words:
         head = words[0]
         if re.fullmatch(r"[A-Za-z_]\w*=\S*", head):
             words = words[1:]
-        elif head == "xargs" and len(words) > 1 and not fanned_program(words):
-            break
+        elif head == "xargs":
+            inner = fanned_program(words)
+            if len(words) > 1 and not inner:
+                break
+            words = inner
         elif head in COMMAND_WRAPPERS:
             words = words[1:]
             while words and (words[0].startswith("-") or (head == "env" and "=" in words[0])):
