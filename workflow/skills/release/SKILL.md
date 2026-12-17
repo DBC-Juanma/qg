@@ -114,9 +114,9 @@ for their grill again. `qg rc next` gives the open RC's step and the RC is launc
 TODO (its ACs, QA rows and fix lines), its plan, the failing evidence of the newest verify or release run for it, and
 the coder card. It sends the brief to the item's own live session, or launches a new one in the background
 (`claude --bg`) with the project's worker profile, in its own worktree (`vNNN-<item id>`) cut from `rc/vNNN` on the
-item's branch, and records its id on the item. A session takes one item: another item never goes into it. At most 4
-workers run at a time: handoff refuses a fifth and `next` waits until one is merged. Each worker compacts at 200k
-tokens of context. `--brief FILE` only adds text in front when something is not in the TODO.
+item's branch, and records its id on the item. A session takes one item: another item never goes into it. At most 6
+workers run at a time: handoff refuses a seventh and `next` waits until one is merged. Each worker compacts at 200k
+tokens of context, set in its own settings file. `--brief FILE` only adds text in front when something is not in the TODO.
 
 The coder card (`../../templates/coder.md`) is the one place for what a coder does, runs and decides; nothing else
 repeats it to a coder. The test a coder writes guards against regressions: the AC itself is done only when QA has

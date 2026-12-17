@@ -1253,6 +1253,7 @@ def cmd_worker(args: argparse.Namespace) -> int:
         return 0
     directory = worker.add_worktree(root, args.name, args.base_branch, branch)
     worker.write_brief(root, args.name, text)
+    worker.write_settings(root, args.name, profile)
     handle = worker.launch(directory, claude, args.name)
     note = "" if has_profile else f" (no lean profile for {root.name})"
     print(f"OK {args.name} {directory} {handle}{note}")

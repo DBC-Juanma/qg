@@ -3,7 +3,6 @@ beside the main checkout (`<repo>-worktrees/<name>`). `claude agents` lists them
 opens one."""
 
 import json
-import os
 import re
 import shlex
 import subprocess
@@ -15,6 +14,10 @@ from qg.util import die
 
 MODEL = "claude-opus-5-5"
 CONTEXT_CAP = 200000
+WORKER_ENV = {
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": str(CONTEXT_CAP),
+    "CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP": "1",
+}
 STOP_SECONDS = 60
 WORKFLOW = Path(__file__).resolve().parent.parent / "workflow"
 CARD = WORKFLOW / "templates" / "coder.md"
@@ -60,6 +63,30 @@ def add_worktree(root: Path, name: str, base: str, branch: str) -> Path:
     return path
 
 
+def profile_file(root: Path, profile: Path | None = None) -> Path:
+    """Returns the lean profile of a worker of main checkout `root`: `profile`, by default `root`'s
+    .claude/worker-profile.json (it may not exist)."""
+    return profile or root / ".claude" / "worker-profile.json"
+
+
+def settings_file(root: Path, name: str) -> Path:
+    """Returns where the settings of worker `name` of main checkout `root` are written, beside the
+    briefs under qg's state."""
+    return paths.WORKERS / paths.repo_key(str(root)) / f"{name}.settings.json"
+
+
+def write_settings(root: Path, name: str, profile: Path | None = None) -> None:
+    """Writes the `settings_file` of worker `name`: its `profile_file` when that is a file, with
+    WORKER_ENV added to its env. A background session keeps the daemon's environment, never the
+    launcher's, and `--resume` wakes it with the settings it started with."""
+    source = profile_file(root, profile)
+    settings = json.loads(source.read_text()) if source.is_file() else {}
+    settings["env"] = {**settings.get("env", {}), **WORKER_ENV}
+    written = settings_file(root, name)
+    written.parent.mkdir(parents=True, exist_ok=True)
+    written.write_text(json.dumps(settings, indent=1) + "\n")
+
+
 def claude_command(
     root: Path,
     brief: Path,
@@ -68,20 +95,15 @@ def claude_command(
     effort: str | None = None,
     profile: Path | None = None,
 ) -> tuple[list[str], bool]:
-    """Returns the argv that starts a worker named `name` in the background on `brief`, with
-    `--settings` when `profile` (by default `root`'s .claude/worker-profile.json) is a file, and
-    whether it is."""
-    settings = profile or root / ".claude" / "worker-profile.json"
-    has_profile = settings.is_file()
-    argv = ["env", f"CLAUDE_CODE_AUTO_COMPACT_WINDOW={CONTEXT_CAP}", "claude", "--bg"]
-    argv += ["--name", name]
-    if has_profile:
-        argv += ["--settings", str(settings)]
+    """Returns the argv that starts a worker named `name` in the background on `brief` with its
+    `settings_file` (written by `write_settings` before the launch), and whether its
+    `profile_file` is a file."""
+    argv = ["claude", "--bg", "--name", name, "--settings", str(settings_file(root, name))]
     argv += ["--permission-mode", "auto", "--model", model]
     if effort:
         argv += ["--effort", effort]
     argv += ["--", prompt(brief)]
-    return argv, has_profile
+    return argv, profile_file(root, profile).is_file()
 
 
 def card(landing: str) -> str:
@@ -162,9 +184,8 @@ def send(entry: dict, brief: Path) -> str:
             f"in the background: qg can only message sessions it started. Its brief is {brief}."
         )
     stop(entry)
-    env = {**os.environ, "CLAUDE_CODE_AUTO_COMPACT_WINDOW": str(CONTEXT_CAP)}
     argv = ["claude", "--bg", "--resume", entry["sessionId"], "--", prompt(brief)]
-    done = proc.run(argv, cwd=entry["cwd"], env=env)
+    done = proc.run(argv, cwd=entry["cwd"])
     started = _started(done)
     if started is not None and started != entry["id"]:
         proc.run(["claude", "stop", started])

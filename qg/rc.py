@@ -1359,7 +1359,9 @@ def handoff(
     base = open_branch(root)
     directory = root if base is None else _worktree(root, rc, item, base)
     named = f"{rc.front.rc}-{item.id}"
-    claude, _ = worker.claude_command(worker.main_checkout(str(root)), written, named)
+    main = worker.main_checkout(str(root))
+    claude, _ = worker.claude_command(main, written, named)
+    worker.write_settings(main, named)
     handle = worker.launch(directory, claude, named)
     rc.front.items[rc.front.items.index(item)] = replace(item, session=handle)
     sha = write(repo, [rc], f"rc {rc.front.rc}: handoff #{item_id} to {handle}")
