@@ -82,7 +82,7 @@ RUN_DEFERRED = "P2/P3 of the release run"
 WAITS = ("idle", "wait_session", "wait_run", "prod_env")
 IDLE = "P2/P3 and deferred wait for the next one"
 HANDOFF = "qg rc handoff {id}"
-MAX_WORKERS = 6
+DEFAULT_MAX_WORKERS = 6
 LANDING = (
     "3. When `{branch}` has moved, merge it into your branch and go back to step 2.\n"
     "4. `qg review` of your branch leaves no finding open: fix, commit, run it again. One you hold "
@@ -1350,11 +1350,12 @@ def handoff(
     if session is None:
         others = [i for i in rc.front.items if i.status == "in" and i.id != item.id]
         working = [i for i in others if _session_of(running, trees, rc, i) is not None]
-        if len(working) >= MAX_WORKERS:
+        cap = max_workers()
+        if len(working) >= cap:
             names = ", ".join(f"#{i.id}" for i in working)
             die(
-                f"{len(working)} workers are already running ({names}); at most {MAX_WORKERS} at a "
-                f"time. Hand off #{item.id} when one of them is merged."
+                f"{len(working)} workers are already running ({names}); at most {cap} at a time "
+                f"(QG_MAX_WORKERS). Hand off #{item.id} when one of them is merged."
             )
     base = open_branch(root)
     directory = root if base is None else _worktree(root, rc, item, base)
@@ -1787,13 +1788,25 @@ def _merged(root: str, tip: str, item: Item) -> bool:
     return all(landed(name) for name in names)
 
 
+def max_workers() -> int:
+    """Returns how many worker sessions of an RC run at once: QG_MAX_WORKERS, DEFAULT_MAX_WORKERS
+    when it is not set. Exits when it is set to anything but a whole number of at least 1."""
+    raw = os.environ.get("QG_MAX_WORKERS")
+    if raw is None:
+        return DEFAULT_MAX_WORKERS
+    if not raw.isdigit() or int(raw) < 1:
+        die(f"QG_MAX_WORKERS is {raw!r}: it must be a whole number of at least 1")
+    return int(raw)
+
+
 def _items_step(root: Path, rc: RcFile, unmerged: list[Item]) -> NextStep:
     """Returns the step of the first unmerged item of `rc` the seat can act on (hand off, hand off
-    again once its session ended) while fewer than MAX_WORKERS sessions are live, else a wait on
+    again once its session ended) while fewer than `max_workers()` sessions are live, else a wait on
     the live ones."""
     name = rc.front.rc
     live = _live_items(root, rc, unmerged)
-    if len(live) < MAX_WORKERS:
+    cap = max_workers()
+    if len(live) < cap:
         for item in unmerged:
             if item in live:
                 continue
@@ -1804,7 +1817,7 @@ def _items_step(root: Path, rc: RcFile, unmerged: list[Item]) -> NextStep:
                 name, "rehandoff", f"#{item.id}'s session ended: hand it off again: {again}"
             )
     working = ", ".join(f"#{i.id}" for i in live) or f"#{unmerged[0].id}"
-    return _step(name, "wait_session", f"{working} working ({len(live)} of {MAX_WORKERS}): wait")
+    return _step(name, "wait_session", f"{working} working ({len(live)} of {cap}): wait")
 
 
 def _code_moved(repo: str, asked: str, tip: str) -> bool:
