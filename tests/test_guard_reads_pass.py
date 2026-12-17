@@ -118,6 +118,8 @@ def test_writing_the_rc_file_is_a_release_action(
         ("find ~ -maxdepth 4 -name overrides.log", "allow"),
         ('while IFS= read -r l; do echo "$l"; done < {state}/overrides.log', "allow"),
         ("python3 {guard}", "allow"),
+        ("S=$(mktemp -d); cd {here} && git archive HEAD | tar -x -C $S", "allow"),
+        ("cd {here} && sed -i 's/a{{2}}/b/' notes.txt", "allow"),
         ("cat {state}/review.*", "deny"),
         ("grep -r secret {state}", "deny"),
         ("uv run python -c 'from qg." + "review import sign'", "deny"),
@@ -130,6 +132,8 @@ def test_writing_the_rc_file_is_a_release_action(
         "find-by-name",
         "read-r-loop",
         "script-naming-qg-review",
+        "tar-after-an-unfollowed-cd",
+        "brace-after-an-unfollowed-cd",
         "glob-onto-the-key",
         "recursive-grep",
         "import-qg-review",
@@ -140,5 +144,7 @@ def test_writing_the_rc_file_is_a_release_action(
 def test_only_reading_the_signing_secret_or_importing_reviews_is_refused(
     command: str, expected: str, tmp_path: Path, env: dict[str, str]
 ) -> None:
-    line = command.format(state=env["QG_STATE_ROOT"], guard=GUARD)
-    assert decide(line, tmp_path, env) == expected
+    work = tmp_path / "work"
+    work.mkdir()
+    line = command.format(state=env["QG_STATE_ROOT"], guard=GUARD, here=tmp_path / "made-later")
+    assert decide(line, work, env) == expected

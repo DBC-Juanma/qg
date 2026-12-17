@@ -42,15 +42,14 @@ SCRIPT_BYTES = 1 << 20
 REVIEWS_WORD = re.compile(rf"(?<![\w.-])({re.escape(STATE_ROOT.name)}|\$\{{?QG_STATE_ROOT\}}?)/reviews(?![\w.-])")
 STATE_WORD = re.compile(r"\.local/state|state/qg|QG_STATE_ROOT")
 KEY_WORD = re.compile(r"(?<![A-Za-z0-9])key(?![A-Za-z0-9])")
-CHANGES_DIR = re.compile(r"(?<![\w-])(?:cd|pushd)(?![\w-])")
 
 
 def review_places(command: str, cwd: str) -> tuple[list[Path], list[str]]:
     """The directories a Bash line works in (cwd and every directory its cd/pushd visits; a sequence that cannot be
-    followed counts as STATE_ROOT when the line changes directory or names qg's state folder, fail closed) and its
-    words, raw tokens included."""
+    followed counts as STATE_ROOT when the line names qg's state folder, fail closed) and its words, raw tokens
+    included."""
     visited = visited_directories(command, cwd)
-    unknown = [STATE_ROOT] if STATE_WORD.search(command) or CHANGES_DIR.search(command) else []
+    unknown = [STATE_ROOT] if STATE_WORD.search(command) else []
     places = [Path(cwd), *(visited if visited is not None else unknown)]
     words = re.findall(r"[^\s'\"=;&|()<>`]+", command)
     return places, words
