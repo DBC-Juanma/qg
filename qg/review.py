@@ -23,7 +23,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from qg import affected, config, git, jail, paths, proc, qa, settings
+from qg import affected, config, conformance, git, jail, paths, proc, qa, settings
 from qg import agent as agents
 from qg.sandbox import base_env
 from qg.util import atomic_write, die, fill, now_iso
@@ -37,6 +37,7 @@ REVIEWED_KINDS = ("correctness", "simplify", "rules")
 SUGGESTIONS = ("simplify", "rules")
 DECLARED = "declared"
 TWIN = "twin"
+CONFORMANCE = conformance.KIND
 PRESENT = "present"
 RESOLVED = "resolved"
 CLAUDE_MD = "CLAUDE.md"
@@ -259,8 +260,19 @@ def _earlier(repo: str, branch: str, sha: str, rc_tip: str) -> list[Finding]:
     records of the branch's own commits (a sha that is an ancestor of `sha` and not yet in
     `rc_tip`, or a record of the same branch name, so neither a rename nor a rebase alone drops
     one) and of `sha`'s own record, but those a review already found resolved; twin findings left
-    out since qg checks them again; one per id, the newest copy."""
-    related = [
+    out since qg checks them again, and conformance findings, judged afresh; one per id, the
+    newest copy."""
+    related = _related(repo, branch, sha, rc_tip)
+    resolved = _resolved(related)
+    fresh = (TWIN, CONFORMANCE)
+    held = [f for r in related for f in r.findings if f.kind not in fresh and f.id not in resolved]
+    return list({f.id: f for f in held}.values())
+
+
+def _related(repo: str, branch: str, sha: str, rc_tip: str) -> list[Record]:
+    """Returns the records of `sha` and of the branch's own commits, oldest first: a sha that is
+    an ancestor of `sha` and not yet in `rc_tip`, or a record of the same branch name."""
+    return [
         r
         for r in records(repo)
         if r.sha == sha
@@ -269,9 +281,15 @@ def _earlier(repo: str, branch: str, sha: str, rc_tip: str) -> list[Finding]:
             and (r.branch == branch or git.is_ancestor(repo, r.sha, sha))
         )
     ]
-    resolved = _resolved(related)
-    held = [f for r in related for f in r.findings if f.kind != TWIN and f.id not in resolved]
-    return list({f.id: f for f in held}.values())
+
+
+def _unjudged(repo: str, branch: str, sha: str, rc_tip: str) -> list[Finding]:
+    """Returns the conformance findings of the newest reviewed record of the branch's own commits
+    (a record holding only declared items is no review), kept open when the judge does not run on
+    `sha`: a rename or an RC edit never clears them. A skipped judge carries them on, so the
+    newest review holds every one still open."""
+    reviewed = [r for r in _related(repo, branch, sha, rc_tip) if r.reviewed]
+    return [f for f in reviewed[-1].findings if f.kind == CONFORMANCE] if reviewed else []
 
 
 def _resolved(among: list[Record]) -> set[str]:
@@ -334,7 +352,7 @@ def render_prompt(
 
 
 def _ask(
-    record: Record, inside: Path, src: Path, prompt: str
+    record: Record, inside: Path, src: Path, prompt: str, schema: dict[str, Any] = SCHEMA
 ) -> tuple[dict[str, Any], float | None]:
     """Runs the confined reviewer: read and search tools only, `inside` its read-only working
     directory, `src` the read-only checkout. Returns its structured answer and cost; exits when
@@ -357,7 +375,7 @@ def _ask(
         inner = [
             *agents.claude_command(claude, prompt, None, None, src, TOOLS),
             "--json-schema",
-            json.dumps(SCHEMA),
+            json.dumps(schema),
         ]
         command = jail.command(
             inner,
@@ -452,16 +470,36 @@ def review(repo: str, branch: str | None) -> tuple[Record, bool]:
     earlier = _earlier(repo, name, sha, tip)
     twins = twin_findings(repo, base, sha, config.load(repo, sha).config.twins)
     if twins:
-        record.findings = [*earlier, *twins]
+        record.findings = [*earlier, *_unjudged(repo, name, sha, tip), *twins]
         record.skipped = "twin: the branch is cut again before a review is worth its cost"
         save(repo, record)
         return record, True
     work = _dir(repo) / "work" / sha
     inside, rules, diff, files = _workspace(repo, record, earlier, work)
+    asked = conformance.inputs(repo, name, tip)
     with checkout(repo, sha, work / "src") as src:
         prompt = render_prompt(record, inside, src, rules, diff, files, earlier)
         answer, record.cost_usd = _ask(record, inside, src, prompt)
+        judged = conformance.judge(
+            repo,
+            name,
+            sha,
+            base,
+            tip,
+            inside,
+            src,
+            asked,
+            lambda text, schema: _ask(record, inside, src, text, schema),
+        )
     record.findings, record.verdicts = _merge(answer, earlier, sha)
+    record.findings += [
+        Finding(g.id, CONFORMANCE, g.file, g.line, g.what, g.why) for g in judged.findings
+    ]
+    if judged.skipped:
+        record.findings += _unjudged(repo, name, sha, tip)
+    record.skipped = judged.skipped
+    if judged.cost_usd is not None:
+        record.cost_usd = (record.cost_usd or 0.0) + judged.cost_usd
     record.at = now_iso()
     save(repo, record)
     shutil.rmtree(inside, ignore_errors=True)
@@ -481,6 +519,11 @@ def dismiss(repo: str, finding_id: str, why: str) -> Finding:
     finding = next(f for f in holding[-1].findings if f.id == finding_id)
     if finding.kind == TWIN:
         die(f"{finding_id} is a twin finding, which no one dismisses: {finding.why}")
+    if finding.kind == CONFORMANCE:
+        die(
+            f"{finding_id} is a conformance finding, which no one dismisses: it is fixed in the "
+            f"code, or by the operator changing the grill. {finding.what}"
+        )
     if finding.dismissed is not None:
         die(f"{finding_id} was dismissed on {finding.dismissed_at}: {finding.dismissed}")
     when = now_iso()
@@ -494,20 +537,23 @@ def dismiss(repo: str, finding_id: str, why: str) -> Finding:
 
 
 def _holder_only(repo: str) -> None:
-    """Exits unless the caller may dismiss: a Claude Code session (CLAUDE_CODE_SESSION_ID set) only
-    when the release seat of `repo`'s project, read as the guard reads it, names it; the operator's
-    own terminal, outside any session, always."""
+    """Exits unless the caller may dismiss: an agent session (util.agent_session) only when the
+    release seat of `repo`'s project, read as the guard reads it, names the Claude Code session
+    (CLAUDE_CODE_SESSION_ID) it runs in, so never an Antigravity one; the operator's own terminal,
+    outside any session, always."""
     from qg import rc
+    from qg.util import agent_session
 
-    session = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    session = agent_session()
     if not session:
         return
     guard = rc._guard()
     project = guard.project_of(rc.root_of(repo))
     holder = guard.seat_holder(project) if project is not None else None
-    if holder != session:
+    if holder is None or holder != os.environ.get("CLAUDE_CODE_SESSION_ID"):
         die(
-            f"only the session holding the release seat of {project} dismisses a review finding "
+            f"only the Claude Code session holding the release seat of {project} dismisses a "
+            f"review finding "
             f"(seat: {holder or 'free'}; this session: {session}); the coder fixes it with a new "
             f"commit and `qg review` again"
         )
@@ -564,7 +610,7 @@ def lines(record: Record) -> list[str]:
         f"{record.rc_tip[:7]} (base {record.base[:7]}): {state}{cost}"
     ]
     if record.skipped:
-        shown.append(f"  reviewer not started: {record.skipped}")
+        shown.append(f"  skipped: {record.skipped}")
     for finding in record.findings:
         held = "open" if finding.dismissed is None else f"dismissed: {finding.dismissed}"
         item = f" #{finding.item}" if finding.item is not None else ""

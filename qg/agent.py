@@ -69,19 +69,22 @@ def confined(
     retry_on_limit: bool = False,
     model: str = "opus",
     home: Path | None = None,
+    run_dir: Path | None = None,
 ) -> AgentResult:
     """Runs one headless Claude Code in the jail over the sandbox checkout, writable only when
     `edits`, on `model`, with `out_dir` its one other writable directory and `readable` shown
     read-only; its output lands in `logs/<name>-output.json` and its log in
     `logs/<name>-agent.log`, both out of the agent's reach, and what it spent in the ledger of
-    stage `stage` (see qg.usage). Its fresh HOME is `home`, by default the run's one simplify
-    home; agents running at once need one each. Raises AccountFailure when the CLI refused to run
+    stage `stage` (see qg.usage), all under `run_dir`, by default the run's directory. Its fresh
+    HOME is `home`, by default the simplify home under `run_dir`; agents running at once need one
+    each. Raises AccountFailure when the CLI refused to run
     it (see `qa.usage_limit`), after the one retry on another account when `retry_on_limit`."""
     claude = jail.claude_binary()
-    home = home or paths.simplify_home(box.run_id)
-    err = paths.logs_dir(box.run_id) / f"{name}-agent.log"
-    out = paths.logs_dir(box.run_id) / f"{name}-output.json"
-    ledger = paths.usage_file(box.run_id, stage)
+    where = run_dir or paths.run_dir(box.run_id)
+    home = home or where / "simplify-home"
+    err = where / "logs" / f"{name}-agent.log"
+    out = where / "logs" / f"{name}-output.json"
+    ledger = where / "usage" / f"{stage}.jsonl"
     jail.prepare_home(home, needed)
     command = jail.command(
         claude_command(claude, prompt, max_turns, max_cost_usd, out_dir, tools, readable, model),

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install qg's Claude Code workflow for this user. In: nothing. Out: plugins installed, CLIs linked into ~/.local/bin, LSP binaries, claude-burn timer, qg-dream@ units (instances enabled by hand); exit 1 on the first failure.
+# Install qg's Claude Code workflow for this user. In: nothing. Out: plugins installed, CLIs linked into ~/.local/bin, LSP binaries, claude-burn timer, qg-dream@ units (instances enabled by hand), qg registered with agy when it is installed; exit 1 on the first failure.
 set -euo pipefail
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 repo=$(cd "$here/../.." && pwd)
@@ -28,6 +28,10 @@ for tool in "$here"/*; do
 done
 
 "$here/lsp-setup"
+
+if command -v agy >/dev/null; then
+  python3 "$repo/workflow/agy/register.py"
+fi
 
 cp "$repo/workflow/systemd/claude-burn.service" "$repo/workflow/systemd/claude-burn.timer" "$HOME/.config/systemd/user/"
 cp "$repo/workflow/systemd/qg-dream@.service" "$repo/workflow/systemd/qg-dream@.timer" "$HOME/.config/systemd/user/"

@@ -100,6 +100,32 @@ class SimplifyOutcome:
     ref: str | None = None
 
 
+@dataclass(frozen=True)
+class Place:
+    """Where one simplify pass keeps its files: `sdir` the diff, summary, agent output and commit
+    message; `run_dir` the logs, usage ledger and agent home (see agent.confined); `label` the
+    commit message's last line."""
+
+    sdir: Path
+    run_dir: Path
+    label: str
+
+
+@dataclass(frozen=True)
+class Pass:
+    """What one simplify pass left: why its agent is not trusted (empty when it is, and then
+    nothing else was done), cost, turns, its notes, the files it changed, the commit holding them
+    (None when it changed nothing) and the agent's explained summary."""
+
+    problems: list[str]
+    cost_usd: float | None
+    turns: int | None
+    notes: list[str]
+    changed: list[str]
+    sha: str | None
+    explained: dict[str, list[str]]
+
+
 def render_prompt(
     box: Sandbox,
     base: str,
@@ -108,10 +134,10 @@ def render_prompt(
     max_turns: int,
     paths_allowed: tuple[str, ...],
     queued: list[backlog.Item],
+    sdir: Path,
 ) -> str:
-    """Fills simplify_prompt.md with the base, sha, diffstat, changed files, output paths and the
-    repository's simplify queue."""
-    sdir = paths.simplify_dir(box.run_id)
+    """Fills simplify_prompt.md with the base, sha, diffstat, changed files, output paths under
+    `sdir` and the repository's simplify queue."""
     listed = files[:FILE_LINES]
     more = [f"[{len(files) - FILE_LINES} more files]"] if len(files) > FILE_LINES else []
     stat_lines = stat.splitlines()
@@ -243,22 +269,22 @@ def explain(summary: Path, secrets: tuple[str, ...]) -> dict[str, list[str]]:
     return explained
 
 
-def _message(run_id: str, request: Request, base: str, changed: list[str], notes: list[str]) -> str:
-    """Builds the commit message: `simplify:` first, what changed, the run id last."""
+def _message(sha: str, base: str, changed: list[str], notes: list[str], label: str) -> str:
+    """Builds the commit message: `simplify:` first, what changed, `label` last."""
     lines = [
-        f"simplify: {len(changed)} file(s) of {request.sha[:8]} against {base[:8]}",
+        f"simplify: {len(changed)} file(s) of {sha[:8]} against {base[:8]}",
         "",
         *([f"- {note}" for note in notes] or ["- the agent left no summary; see the files below"]),
         "",
         "Files:",
         *[f"- {name}" for name in changed],
         "",
-        f"qg run {run_id}",
+        label,
     ]
     return "\n".join(lines) + "\n"
 
 
-def _commit(box: Sandbox, request: Request, base: str, changed: list[str], notes: list[str]) -> str:
+def _commit(box: Sandbox, base: str, changed: list[str], notes: list[str], place: Place) -> str:
     """Commits `changed` on top of the sandbox's HEAD and returns the new commit's sha."""
     src = box.src
     if _git(src, "rev-parse", "HEAD").strip() != box.sha:
@@ -268,8 +294,8 @@ def _commit(box: Sandbox, request: Request, base: str, changed: list[str], notes
     if sorted(name for name in staged if name) != sorted(changed):
         raise SimplifyFailure("the staged files differ from the files the agent changed")
     _refuse_modes(src)
-    message = paths.simplify_dir(box.run_id) / "commit-message.txt"
-    atomic_write(message, _message(box.run_id, request, base, changed, notes))
+    message = place.sdir / "commit-message.txt"
+    atomic_write(message, _message(box.sha, base, changed, notes, place.label))
     _git(src, *IDENTITY, "-c", "commit.gpgsign=false", "commit", "-q", "-F", str(message))
     sha = _git(src, "rev-parse", "HEAD").strip()
     parent = _git(src, "rev-parse", f"{sha}^").strip()
@@ -281,6 +307,91 @@ def _commit(box: Sandbox, request: Request, base: str, changed: list[str], notes
     return sha
 
 
+def simplify_pass(
+    box: Sandbox,
+    cfg: Config,
+    base: str,
+    place: Place,
+    hidden: tuple[str, ...],
+    ends: float | None = None,
+) -> Pass:
+    """Runs the confined /simplify agent over `base..box.sha` in `box.src`, within cfg.simplify's
+    limits and before monotonic time `ends` when given; commits what it changed on top of
+    `box.sha` in the sandbox. Raises SimplifyFailure when the agent touched what it may not or
+    the commit is not what it checked, AccountFailure (qg.proc) when no Claude account can run
+    it."""
+    limits = cfg.simplify
+    sdir = place.sdir
+    sdir.mkdir(parents=True, exist_ok=True)
+    atomic_write(sdir / "diff.patch", git.diff_between(box.repo, base, box.sha))
+    files = git.paths_between(box.repo, base, box.sha)
+    needed = cfg.timeouts["audit"] * 60 + jail.LOGIN_MARGIN_SECONDS
+    jail.ensure_login(jail.claude_binary(), base_env(), needed)
+    if porcelain(box.src):
+        raise SimplifyFailure("the sandbox was not clean before the simplify agent ran")
+    gitfile, ignored_before = snapshot(box.src)
+    queued = backlog.load(box.repo)
+    accepted = {item.file for item in queued if item.status == backlog.ACCEPTED}
+    in_diff = set(git.paths_between(box.repo, base, box.sha, "AM")) | accepted
+    prompt = render_prompt(
+        box,
+        base,
+        git.stat_between(box.repo, base, box.sha),
+        files,
+        limits.max_turns,
+        limits.paths,
+        queued,
+        sdir,
+    )
+    limit = limits.time_limit_minutes * 60
+    if ends is not None:
+        limit = min(limit, ends - time.monotonic())
+    agent = agents.confined(
+        box,
+        prompt,
+        name="simplify",
+        stage="audit",
+        tools=TOOLS,
+        edits=True,
+        max_turns=limits.max_turns,
+        max_cost_usd=limits.max_cost_usd,
+        out_dir=sdir,
+        limit=limit,
+        needed=needed,
+        run_dir=place.run_dir,
+    )
+    if agent.problems:
+        return Pass(agent.problems, agent.cost_usd, agent.turns, [], [], None, {})
+    gitfile_after, ignored_after = snapshot(box.src)
+    if gitfile_after != gitfile:
+        raise SimplifyFailure("the simplify agent rewrote the sandbox's .git file")
+    if ignored_after != ignored_before:
+        raise SimplifyFailure("the simplify agent added, removed or changed an ignored file")
+    explained = explain(sdir / "summary.json", hidden)
+    atomic_write(sdir / "explained.json", json.dumps(explained, indent=2) + "\n")
+    added = backlog.ingest(box.repo, box.run_id, box.sha, explained["left_alone"], box.src)
+    notes = [
+        *([] if (sdir / "summary.json").is_file() else ["the agent wrote no summary.json"]),
+        *(
+            [f"{len(explained['unreviewed'])} file(s) unreviewed"]
+            if explained["unreviewed"]
+            else []
+        ),
+        *([f"{len(added)} queued for the operator"] if added else []),
+    ]
+    changed = _paths(porcelain(box.src))
+    if not changed:
+        return Pass([], agent.cost_usd, agent.turns, notes, [], None, explained)
+    try:
+        _refuse_unsafe(box.src, changed, in_diff, limits.paths)
+    except SimplifyFailure:
+        atomic_write(sdir / "rejected.diff", _git(box.src, "diff", "HEAD"))
+        raise
+    sha = _commit(box, base, changed, explained["changes"], place)
+    atomic_write(sdir / "applied.diff", git.diff_between(box.repo, box.sha, sha))
+    return Pass([], agent.cost_usd, agent.turns, notes, changed, sha, explained)
+
+
 def run_simplify(box: Sandbox, cfg: Config, request: Request) -> SimplifyOutcome:
     """Runs the confined /simplify agent over `base..sha`; commits and publishes what it fixes.
 
@@ -290,100 +401,42 @@ def run_simplify(box: Sandbox, cfg: Config, request: Request) -> SimplifyOutcome
     if not base:
         return SimplifyOutcome("skipped", "no base: there is no diff to simplify")
     started = time.monotonic()
-    limits = cfg.simplify
-    sdir = paths.simplify_dir(box.run_id)
-    sdir.mkdir(exist_ok=True)
+    place = Place(paths.simplify_dir(box.run_id), paths.run_dir(box.run_id), f"qg run {box.run_id}")
+    place.sdir.mkdir(exist_ok=True)
     hidden = redact.run_secrets(cfg)
     try:
-        atomic_write(sdir / "diff.patch", git.diff_between(box.repo, base, box.sha))
-        files = git.paths_between(box.repo, base, box.sha)
         audited = None
         if cfg.audit is not None and request.mode == "nightly":
             start = audit.audit_start(box.repo, base)
-            audited = audit.run(box, cfg, start, reviewable(box, start, limits.paths), hidden)
-        needed = cfg.timeouts["audit"] * 60 + jail.LOGIN_MARGIN_SECONDS
-        jail.ensure_login(jail.claude_binary(), base_env(), needed)
-        if porcelain(box.src):
-            raise SimplifyFailure("the sandbox was not clean before the simplify agent ran")
-        gitfile, ignored_before = snapshot(box.src)
-        queued = backlog.load(box.repo)
-        accepted = {item.file for item in queued if item.status == backlog.ACCEPTED}
-        in_diff = set(git.paths_between(box.repo, base, box.sha, "AM")) | accepted
-        prompt = render_prompt(
-            box,
-            base,
-            git.stat_between(box.repo, base, box.sha),
-            files,
-            limits.max_turns,
-            limits.paths,
-            queued,
+            audited = audit.run(box, cfg, start, reviewable(box, start, cfg.simplify.paths), hidden)
+        done = simplify_pass(
+            box, cfg, base, place, hidden, started + cfg.stage_minutes("audit") * 60
         )
-        limit = min(
-            limits.time_limit_minutes * 60,
-            cfg.stage_minutes("audit") * 60 - (time.monotonic() - started),
-        )
-        agent = agents.confined(
-            box,
-            prompt,
-            name="simplify",
-            stage="audit",
-            tools=TOOLS,
-            edits=True,
-            max_turns=limits.max_turns,
-            max_cost_usd=limits.max_cost_usd,
-            out_dir=sdir,
-            limit=limit,
-            needed=needed,
-        )
-        problems, turns = agent.problems, agent.turns
-        cost = _total(agent.cost_usd, audited.cost_usd if audited else None)
+        turns = done.turns
+        cost = _total(done.cost_usd, audited.cost_usd if audited else None)
         stats = ", ".join(
             [
                 *([f"{turns} turns"] if turns is not None else []),
                 *([f"${cost:.2f}"] if cost is not None else []),
             ]
         )
-        if problems:
-            return SimplifyOutcome("failed", "; ".join(problems), cost, turns)
-        gitfile_after, ignored_after = snapshot(box.src)
-        if gitfile_after != gitfile:
-            raise SimplifyFailure("the simplify agent rewrote the sandbox's .git file")
-        if ignored_after != ignored_before:
-            raise SimplifyFailure("the simplify agent added, removed or changed an ignored file")
-        explained = explain(sdir / "summary.json", hidden)
-        atomic_write(sdir / "explained.json", json.dumps(explained, indent=2) + "\n")
-        added = backlog.ingest(box.repo, box.run_id, box.sha, explained["left_alone"], box.src)
-        notes = [
-            *([audited.note] if audited else []),
-            *([] if (sdir / "summary.json").is_file() else ["the agent wrote no summary.json"]),
-            *(
-                [f"{len(explained['unreviewed'])} file(s) unreviewed"]
-                if explained["unreviewed"]
-                else []
-            ),
-            *([f"{len(added)} queued for the operator"] if added else []),
-            *([stats] if stats else []),
-        ]
+        if done.problems:
+            return SimplifyOutcome("failed", "; ".join(done.problems), cost, turns)
+        notes = [*([audited.note] if audited else []), *done.notes, *([stats] if stats else [])]
         said = f" ({'; '.join(notes)})" if notes else ""
-        changed = _paths(porcelain(box.src))
-        if not changed:
+        if done.sha is None:
             return SimplifyOutcome("passed", "nothing to simplify" + said, cost, turns)
+        tree = git.tree_of(box.repo, done.sha)
         try:
-            _refuse_unsafe(box.src, changed, in_diff, limits.paths)
-        except SimplifyFailure:
-            atomic_write(sdir / "rejected.diff", _git(box.src, "diff", "HEAD"))
-            raise
-        sha = _commit(box, request, base, changed, explained["changes"])
-        tree = git.tree_of(box.repo, sha)
-        atomic_write(sdir / "applied.diff", git.diff_between(box.repo, request.sha, sha))
-        try:
-            ref = git.publish_simplified(box.repo, box.run_id, sha)
+            ref = git.publish_simplified(box.repo, box.run_id, done.sha)
         except SystemExit as exc:
             raise SimplifyFailure(f"the simplified ref could not be created: {exc}") from exc
-        closed = backlog.close(box.repo, box.run_id, explained["changes"])
-        done = f"; fixed from the queue: {', '.join(closed)}" if closed else ""
-        summary = f"{len(changed)} file(s) simplified in {sha[:12]}, published as {ref}{done}"
-        return SimplifyOutcome("passed", summary + said, cost, turns, sha, tree, ref)
+        closed = backlog.close(box.repo, box.run_id, done.explained["changes"])
+        fixed = f"; fixed from the queue: {', '.join(closed)}" if closed else ""
+        summary = f"{len(done.changed)} file(s) simplified in {done.sha[:12]}, published as {ref}"
+        return SimplifyOutcome(
+            "passed", summary + fixed + said, cost, turns, done.sha, tree, ref
+        )
     except proc.Infrastructure:
         raise
     except (SimplifyFailure, audit.AuditFailure, jail.JailError, settings.SettingsError) as exc:

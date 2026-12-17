@@ -29,6 +29,7 @@ from qg import (
     plan,
     prod_env,
     queue,
+    rc_simplify,
     rc_todo,
     redact,
     release,
@@ -81,7 +82,7 @@ RUN_DEFERRED = "P2/P3 of the release run"
 WAITS = ("idle", "wait_session", "wait_run", "prod_env")
 IDLE = "P2/P3 and deferred wait for the next one"
 HANDOFF = "qg rc handoff {id}"
-MAX_WORKERS = 4
+MAX_WORKERS = 6
 LANDING = (
     "3. When `{branch}` has moved, merge it into your branch and go back to step 2.\n"
     "4. `qg review` of your branch leaves no finding open: fix, commit, run it again. One you hold "
@@ -162,6 +163,7 @@ class Front:
     next: str | None
     verify_base: str | None = None
     cut_at_open: bool = False
+    simplified: str | None = None
     items: list[Item] = field(default_factory=list)
     carried: list[Carried] = field(default_factory=list)
     blocking: list[Blocking] = field(default_factory=list)
@@ -2459,7 +2461,9 @@ def launch(
     its `rc/vNNN` tip, and an older one gets `rc/vNNN` at the default branch's tip (kept when a
     failed launch left it there); either records that sha as `frozen_sha` and takes its plans as
     of it. A fixing RC re-verifies the tip of its branch as it is. `queue_release(ref, phases,
-    plan_dir, base)` queues the release and returns its run or ticket id. Records `verifying`, the
+    plan_dir, base)` queues the release and returns its run or ticket id. An RC cut at open first
+    gets one simplify pass over its whole diff (qg.rc_simplify), so the sha it freezes or
+    re-verifies holds its fixes. Records `verifying`, the
     base, the run with `plans <sha7>` in its notes and `launched` on every live item (what
     `grill_due` answers from), and commits where check_writable says. Returns the RC, the run id
     and the commit."""
@@ -2474,6 +2478,7 @@ def launch(
             die(f"{rc.name} is not ready to launch; fix these first (qg rc review):\n{listed}")
         if f.cut_at_open:
             ref = f.branch or die(f"{rc.name} is cut at open but has no branch")
+            rc_simplify.simplify_rc(repo, rc)
             sha = git.tip_of_branch(root, ref) or die(f"{rc.name}: branch {ref} does not exist")
         else:
             ref, (branch, sha) = f"rc/{f.rc}", _default(Path(root))
@@ -2484,6 +2489,8 @@ def launch(
                 )
     elif f.status == "fixing":
         ref = f.branch or die(f"{rc.name} is fixing but has no branch")
+        if f.cut_at_open:
+            rc_simplify.simplify_rc(repo, rc)
         sha = git.tip_of_branch(root, ref) or die(f"{rc.name}: branch {ref} does not exist")
         fold_fixes(repo, rc)
         fold_decided(rc)

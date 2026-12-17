@@ -40,8 +40,12 @@ then read the next one.
 | `idle` | No open RC, or it holds no item yet: nothing to do until work arrives |
 
 Never ask the operator whether to do the next step: the loop decides it. Ask only an operator-only ask: tenant
-consents, passwords and secrets, product decisions such as which RC is the one. A Stop gate enforces it: a final
-message that asks the operator for a loop step is blocked once.
+consents, passwords and secrets, product decisions such as which RC is the one. An ask that carries your
+recommendation and that he has not answered is decided by the recommendation: take it, go on, and name it in your
+next message so he can reverse it; consents, passwords, secrets and anything sent or paid in his name keep waiting.
+One ask waiting never stops the rest of the loop: a stopped check, a dead worker or a merge after a clean review is
+yours to do at once. A Stop gate enforces it: a final message that asks the operator is blocked once, in the release
+repository and from a cwd outside every repository.
 
 The guard enforces the seat and how code lands: what it denies and to whom is in
 [reference.md](reference.md#the-release-seat-and-the-guard). The RC file format, phase tags, forced deploys and
@@ -166,7 +170,8 @@ brought up again); it is never a fix round.
    - more than one unfinished RC;
    - nothing to release.
    The base is `--base`, else the deploy the previous RC recorded with `qg rc close --deployed`, else qg's last
-   deploy to the env. It writes the QA items' plans as of the tip, queues one release run with their phases and
+   deploy to the env. Before it freezes the tip it runs one simplify pass over the whole RC diff and commits its
+   fixes on `rc/vNNN` (again on a relaunch only when code moved since). It writes the QA items' plans as of the tip, queues one release run with their phases and
    records status `verifying` and the run on `rc/vNNN`. An RC of only no-qa items launches too: its QA is `skipped`.
    Before it queues, it prints the pending inbox entries (number and title): what was asked and this release
    leaves out. Read them; one enters first with `qg rc add --from-inbox N`.

@@ -15,6 +15,13 @@ def die(message: str) -> NoReturn:
     raise SystemExit(f"qg: {message}")
 
 
+def agent_session() -> str | None:
+    """Returns the id of the agent session the caller runs in: Claude Code's CLAUDE_CODE_SESSION_ID
+    or Antigravity's ANTIGRAVITY_CONVERSATION_ID; None from the operator's own terminal."""
+    claude = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    return claude or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or None
+
+
 def now_iso() -> str:
     """Returns the current UTC time as an ISO-8601 string with second precision."""
     return datetime.now(UTC).isoformat(timespec="seconds")

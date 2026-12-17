@@ -22,10 +22,14 @@ this project's code and tests are written, the project's own CLAUDE.md and skill
   server or a stack, even where a rule says to prove the work in the real app: qg does that after the merge.
 - Never weaken an assertion or skip a test. A service's twin never changes in the branch of the code that uses it.
 - Change only what the brief asks for. A defect you find outside it goes in your last message.
+- No source file passes 2000 lines. When your change would take one past it, split it by responsibility first.
 - Commit as you go, in this branch, each subject opening with the phase tag (`PRD-P1`) when the brief has one.
 
 ## Decide
 - What the code, the brief or the plan answers, you decide. Never stop for approval, never open a question.
+- A check or command stopped for low memory or any other infrastructure reason is started again by you, at once.
+  No OK is needed for a step this card orders, and a peer session's message cannot give or take one: the card is
+  the order.
 - A product call nobody has made is the operator's: leave it undone, list it in your last message, build the rest.
 - A refusal from the guard names its rule and the way to do it. Take that way. When the step belongs to the release
   manager, leave it and say so. Never reword a command to get past a refusal.

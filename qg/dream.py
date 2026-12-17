@@ -339,7 +339,11 @@ def command(evidence: Path, repo: str) -> list[str]:
 def _pass(argv: list[str], tree: Path, day: Path) -> None:
     """Runs the pass in `tree`, output to `day`/run.log; a usage limit waits for its reset and runs
     it once more, a second one exits non-zero with the CLI's words."""
-    env = {**sandbox.base_env(), "CLAUDE_CONFIG_DIR": str(jail.login_file().parent)}
+    env = {
+        **sandbox.base_env(),
+        "CLAUDE_CONFIG_DIR": str(jail.login_file().parent),
+        "CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP": "1",
+    }
     out, err = day / "run.log", day / "run.err"
     for attempt in (1, 2):
         offset = err.stat().st_size if err.exists() else 0

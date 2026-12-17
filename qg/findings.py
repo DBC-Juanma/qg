@@ -6,7 +6,7 @@ import hashlib
 import os
 
 from qg import backlog, config, cycles, nightly_tasks, paths, queue, rc, report, topics
-from qg.util import die, now_iso
+from qg.util import agent_session, die, now_iso
 
 SERIOUS = ("P0", "P1")
 MINOR = ("P2", "P3")
@@ -94,19 +94,20 @@ def file_night(run_id: str) -> list[int]:
 
 def dismisser(repo: str) -> str:
     """Returns who the caller dismisses a QA finding of `repo` as: OPERATOR from the operator's
-    own terminal, outside any Claude Code session; RELEASE_MANAGER for the session
-    (CLAUDE_CODE_SESSION_ID) the release seat of the repository's project names, read as the
-    guard reads it. Exits for any other session."""
-    session = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    own terminal, outside any agent session; RELEASE_MANAGER for the session (util.agent_session)
+    the release seat of the repository's project names, read as the guard reads it, when that is
+    the Claude Code session (CLAUDE_CODE_SESSION_ID) the caller runs in. Exits for any other
+    session: an Antigravity one too, even if it took the seat."""
+    session = agent_session()
     if not session:
         return OPERATOR
     guard = rc._guard()
     project = guard.project_of(rc.root_of(repo))
     holder = guard.seat_holder(project) if project is not None else None
-    if holder != session:
+    if holder is None or holder != os.environ.get("CLAUDE_CODE_SESSION_ID"):
         die(
-            f"only the session holding the release seat of {project} dismisses a QA finding "
-            f"(seat: {holder or 'free'}; this session: {session})"
+            f"only the Claude Code session holding the release seat of {project} dismisses a "
+            f"QA finding (seat: {holder or 'free'}; this session: {session})"
         )
     return RELEASE_MANAGER
 

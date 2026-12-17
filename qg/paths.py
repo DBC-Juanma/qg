@@ -151,6 +151,12 @@ def simplify_home(run_id: str) -> Path:
     return run_dir(run_id) / "simplify-home"
 
 
+def rc_simplify_dir(repo: str, rc: str, sha: str) -> Path:
+    """Returns the directory of the simplify pass `qg rc launch` runs over RC `rc` of canonical
+    repository `repo` at tip `sha`: its scratch checkout, diff, summary, logs and usage."""
+    return RC / repo_key(repo) / rc / "simplify" / sha[:12]
+
+
 def probe_dir(run_id: str, finding_id: str) -> Path:
     """Returns the directory of one P0's probe: its card, file, run output and agent's home."""
     return run_dir(run_id) / "probes" / finding_id

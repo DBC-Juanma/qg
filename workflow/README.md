@@ -19,8 +19,7 @@ What `install` does:
 
 - `hooks/guard.py` runs before and after tool calls, on every prompt and when a session stops (`hooks/hooks.json`).
   - In the main thread only (subagent calls carry `agent_id` and pass): it blocks reading or dumping files over
-    800 lines, a bare `sleep`, and Chrome screenshots without `scale` ≤ 0.6. When a message talks about a feature
-    it points to the `feature` skill.
+    800 lines and a bare `claude --bg`/`-w` worker launch.
   - For every session and subagent, the release rules: in a repository whose default branch (the branch of
     `origin/HEAD`, else `master`, else `main`) lists `verify.release_branches` in its `.qg/verify.json`, one session
     holds the project's release seat and the rest are denied what the seat reserves. The seat is kept in
@@ -34,6 +33,32 @@ What `install` does:
 - `skills/feature`: one-shot coordinator and workers, the brief, checking the artifact (`qg:feature`).
 - `skills/release`: the release manager's seven steps, one RC per release (`qg:release`).
 - `skills/dream`: the weekly pass, docs current with the code and skills from the week's sessions (`qg:dream`).
+
+## Antigravity (`agy`)
+
+`bin/install` registers qg with agy when `agy` is on the PATH (`agy/register.py`): the plugin in `agy/` through
+`~/.gemini/config/plugins.json`, and the skills `qg`, `release`, `feature` and the user's `grill-with-ui` through
+`skills.json`, both by path, so agy reads this checkout and never a copy. The plugin's `hooks.json` sends every agy
+hook event to `agy/translate.py`, which turns it into the Claude Code event, runs `hooks/guard.py` on it unchanged
+and turns the answer back:
+
+- agy tool names become Claude Code's (`run_command` → Bash, `read_file`/`view_file` → Read, `write_file` → Write,
+  `edit_file` and the `code_action` steps → Edit/MultiEdit, searches → Grep/Glob, `browser_*` → the Playwright tools,
+  `invoke_subagent` → Agent); a command's `Cwd` is its cwd. The guard alone decides, as in Claude Code: any other
+  tool reaches it under its own name, arguments not mapped are ignored, a call naming several paths, contents, edits
+  or search paths is judged on each and refused only when the guard refuses one, and input to a running command
+  (`send_command_input`, `manage_task`) is judged as a command. A guard that fails lets the call through.
+- agy shows hook text to the model only before a model call, so the guard's notes after a tool wait in
+  `$XDG_RUNTIME_DIR/qg-agy/` and go in at the next one; the operator's prompt is read at the first call of a turn.
+- agy's own instructions say a command it runs carries `ANTIGRAVITY_CONVERSATION_ID` (not yet seen in a run); qg
+  then takes it for an agent session and never for the operator (`util.agent_session`).
+
+What the guard cannot tell in agy: agy's subagent calls carry no `agent_id`, so they are judged as the main thread;
+agy hands a hook no tool result; a hook that crashes or times out before it answers lets the call through. An agy
+session takes a free release seat as a Claude Code session does, but the guard sees only Claude Code sessions alive
+(`~/.claude/sessions`), so any other session can take that seat back. `qg review dismiss` and the QA dismissal compare
+the seat with `CLAUDE_CODE_SESSION_ID`, so an agy session never dismisses; that check reads the environment the agy
+session runs in, so in agy it holds only as far as that environment does. qg's own agents and workers stay Claude Code.
 
 ## Plugin `qg-lsp`
 

@@ -18,7 +18,10 @@ build-backend = "uv_build"
 module-root = ""
 
 [dependency-groups]
-dev = ["ruff>=0.6"]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.6",
+]
 
 [tool.ruff]
 line-length = 100
